@@ -12,25 +12,11 @@ PKG_LICENSE:=GPL-2.0-only
 
 LUCI_TITLE:=LuCI support for Phantun
 LUCI_DEPENDS:=+phantun +luci-base
+LUCI_PKGARCH:=all
 
+# luci.mk handles:
+#   - defining Package/luci-app-phantun
+#   - installing luasrc/ → /usr/lib/lua/luci/
+#   - installing po/    → /usr/lib/lua/luci/i18n/  (as .lmo)
+#   - calling $(eval $(call BuildPackage,...)) automatically
 include $(TOPDIR)/feeds/luci/luci.mk
-
-# Translate .po files into binary .lmo files
-define Package/luci-app-phantun/install
-	$(INSTALL_DIR) $(1)/usr/lib/lua/luci/controller
-	$(INSTALL_DATA) ./luasrc/controller/phantun.lua \
-		$(1)/usr/lib/lua/luci/controller/phantun.lua
-
-	$(INSTALL_DIR) $(1)/usr/lib/lua/luci/model/cbi
-	$(INSTALL_DATA) ./luasrc/model/cbi/phantun.lua \
-		$(1)/usr/lib/lua/luci/model/cbi/phantun.lua
-
-	$(INSTALL_DIR) $(1)/usr/lib/lua/luci/i18n
-	$(foreach lang,$(wildcard ./po/*),
-		$(if $(wildcard $(lang)/phantun.po),
-			$(call LuCI/i18n/BuildPO,$(notdir $(lang)),phantun,$(lang)/phantun.po,$(1)/usr/lib/lua/luci/i18n/)
-		)
-	)
-endef
-
-$(eval $(call BuildPackage,luci-app-phantun))
