@@ -1,0 +1,77 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: luci-app-phantun 1.0.0\n"
+"PO-Revision-Date: 2024-01-01 00:00+0800\n"
+"Last-Translator: luci-app-phantun contributors\n"
+"Language: zh_Hans\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "Phantun"
+msgstr "Phantun 隧道"
+
+msgid "Phantun is a UDP-over-TCP tunnel. Add server and/or client instances below. TUN interface names MUST begin with <code>phan-</code>."
+msgstr "Phantun 是将 UDP 流量伪装为 TCP 的隧道工具。在下方添加服务端或客户端实例。TUN 网卡名必须以 <code>phan-</code> 开头。"
+
+msgid "Server Instances"
+msgstr "服务端实例"
+
+msgid "Each row is an independent phantun-server process."
+msgstr "每行对应一个独立的 phantun-server 进程。"
+
+msgid "Client Instances"
+msgstr "客户端实例"
+
+msgid "Each row is an independent phantun-client process."
+msgstr "每行对应一个独立的 phantun-client 进程。"
+
+msgid "Enabled"
+msgstr "启用"
+
+msgid "Local Port"
+msgstr "本地端口"
+
+msgid "Remote Address"
+msgstr "远端地址"
+
+msgid "Format: <code>IP:Port</code>"
+msgstr "格式：<code>IP:Port</code>"
+
+msgid "TUN Interface Name"
+msgstr "TUN 网卡名"
+
+msgid "Must start with <code>phan-</code>"
+msgstr "必须以 <code>phan-</code> 开头"
+
+msgid "TUN Local IP"
+msgstr "TUN 本端 IP"
+
+msgid "TUN Peer IP"
+msgstr "TUN 对端 IP"
+
+msgid "Worker Threads"
+msgstr "工作线程数"
+
+msgid "Leave empty to use all CPU cores"
+msgstr "留空则自动使用全部 CPU 核心"
+
+msgid "auto"
+msgstr "自动"
+
+msgid "Invalid format. Expected IP:Port (e.g. 203.0.113.1:4567)"
+msgstr "格式错误，请填写 IP:Port（例如：203.0.113.1:4567）"
+
+msgid "TUN name must start with 'phan-'"
+msgstr "TUN 网卡名必须以 'phan-' 开头"
+
+msgid "TUN name must not exceed 15 characters (Linux kernel limit)"
+msgstr "TUN 网卡名不能超过 15 个字符（Linux 内核限制）"
+
+#, lua-format
+msgid "Conflict: [%s] is already used by server instance '%s'"
+msgstr "配置冲突：[%s] 已被服务端实例 '%s' 占用"
+
+#, lua-format
+msgid "Conflict: [%s] is already used by client instance '%s'"
+msgstr "配置冲突：[%s] 已被客户端实例 '%s' 占用"

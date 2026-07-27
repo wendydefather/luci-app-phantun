@@ -1,0 +1,29 @@
+# /etc/config/phantun
+# Phantun multi-instance UCI configuration
+# ---
+# Two section types are supported: 'server' and 'client'.
+# Each section name is the user-defined instance identifier.
+# All instances with enabled=1 will be started by /etc/init.d/phantun.
+# ---
+# tun_name MUST begin with the prefix  "phan-"
+# (required by the firewall helper script for automatic rule injection).
+
+# ── Example Server ────────────────────────────────────────────────────────────
+config server 'srv0'
+	option enabled      '0'
+	option local_port   '4567'
+	option remote_addr  '0.0.0.0:4568'
+	option tun_name     'phan-srv0'
+	option tun_local    '192.168.201.1'
+	option tun_peer     '192.168.201.2'
+	# option threads    '2'
+
+# ── Example Client ────────────────────────────────────────────────────────────
+config client 'cli0'
+	option enabled      '0'
+	option local_port   '4568'
+	option remote_addr  '203.0.113.1:4567'
+	option tun_name     'phan-cli0'
+	option tun_local    '192.168.202.1'
+	option tun_peer     '192.168.202.2'
+	# option threads    '2'

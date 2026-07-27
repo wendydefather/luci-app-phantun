@@ -1,0 +1,87 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Phantun procd init script
+# Manages multiple phantun-server and phantun-client instances via UCI.
+
+USE_PROCD=1
+START=99
+STOP=10
+
+PHANTUN_CONF=/etc/config/phantun
+
+# ---------------------------------------------------------------------------
+# _start_instance <section> <type>
+#   section : UCI section name (user-defined instance name)
+#   type    : "server" or "client"
+# ---------------------------------------------------------------------------
+_start_instance() {
+	local cfg="$1"
+	local type="$2"
+
+	local enabled
+	config_get_bool enabled "$cfg" "enabled" 0
+	[ "$enabled" = "1" ] || return 0
+
+	local local_port remote_addr tun_name tun_local tun_peer threads
+
+	config_get local_port  "$cfg" "local_port"  ""
+	config_get remote_addr "$cfg" "remote_addr" ""
+	config_get tun_name    "$cfg" "tun_name"    ""
+	config_get tun_local   "$cfg" "tun_local"   ""
+	config_get tun_peer    "$cfg" "tun_peer"    ""
+	config_get threads     "$cfg" "threads"     ""
+
+	# Mandatory field validation
+	if [ -z "$local_port" ] || [ -z "$remote_addr" ] || \
+	   [ -z "$tun_name" ]  || [ -z "$tun_local" ]   || [ -z "$tun_peer" ]; then
+		logger -t phantun -p daemon.err \
+			"Instance '$cfg' ($type): missing required fields, skipping."
+		return 1
+	fi
+
+	procd_open_instance "phantun_${type}_${cfg}"
+
+	procd_set_param command "/usr/bin/phantun-${type}"
+	procd_append_param command --local  "$local_port"
+	procd_append_param command --remote "$remote_addr"
+	procd_append_param command --tun    "$tun_name"
+	procd_append_param command --tun-local "$tun_local"
+	procd_append_param command --tun-peer  "$tun_peer"
+
+	[ -n "$threads" ] && procd_append_param command --threads "$threads"
+
+	# Redirect stdout/stderr to syslog (readable via logread)
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+
+	# Restart on crash, with 5-second back-off
+	procd_set_param respawn "${respawn_threshold:-3600}" "${respawn_timeout:-5}" "${respawn_retry:-5}"
+
+	procd_close_instance
+
+	logger -t phantun -p daemon.info \
+		"Starting phantun-${type} instance '${cfg}': port=${local_port} remote=${remote_addr} tun=${tun_name}"
+}
+
+start_service() {
+	config_load phantun
+	config_foreach _start_instance server "server"
+	config_foreach _start_instance client "client"
+
+	# Apply firewall rules after instances start
+	[ -x /etc/phantun/firewall.sh ] && /etc/phantun/firewall.sh insert
+}
+
+stop_service() {
+	# Flush phantun-specific firewall rules on stop
+	[ -x /etc/phantun/firewall.sh ] && /etc/phantun/firewall.sh flush
+}
+
+service_triggers() {
+	procd_add_reload_trigger "phantun"
+}
+
+reload_service() {
+	stop_service
+	start_service
+}
