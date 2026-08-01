@@ -57,6 +57,9 @@ _start_instance() {
 
 	[ -n "$threads" ] && procd_append_param command --threads "$threads"
 
+	# Add logging environment variables
+	procd_set_param env RUST_LOG="info" RUST_BACKTRACE="1"
+
 	# Redirect stdout/stderr to syslog (readable via logread)
 	procd_set_param stdout 1
 	procd_set_param stderr 1
