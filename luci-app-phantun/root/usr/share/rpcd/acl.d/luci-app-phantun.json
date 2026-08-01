@@ -1,0 +1,17 @@
+{
+	"luci-app-phantun": {
+		"description": "Grant ACL access for Phantun LuCI app",
+		"read": {
+			"file": {
+				"/etc/config/phantun": [ "read" ]
+			},
+			"uci": [ "phantun" ]
+		},
+		"write": {
+			"file": {
+				"/etc/config/phantun": [ "write" ]
+			},
+			"uci": [ "phantun" ]
+		}
+	}
+}
