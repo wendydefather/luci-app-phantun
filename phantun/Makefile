@@ -65,13 +65,12 @@ endef
 # ---------------------------------------------------------------------------
 
 # The upstream release is a precompiled zip — no compilation needed.
-define Build/Compile
+define Build/Prepare
+	$(INSTALL_DIR) $(PKG_BUILD_DIR)
+	unzip -q -o $(DL_DIR)/$(PKG_SOURCE) -d $(PKG_BUILD_DIR)
 endef
 
-define Build/Install
-	$(INSTALL_DIR) $(PKG_BUILD_DIR)
-	# Unzip the release archive into the build directory.
-	unzip -o $(DL_DIR)/$(PKG_SOURCE) -d $(PKG_BUILD_DIR)
+define Build/Compile
 endef
 
 define Package/phantun/install
