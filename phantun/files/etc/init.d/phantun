@@ -39,6 +39,13 @@ _start_instance() {
 		return 1
 	fi
 
+	if [ "$type" = "client" ]; then
+		case "$local_port" in
+			*:*) ;;
+			*) local_port="127.0.0.1:$local_port" ;;
+		esac
+	fi
+
 	procd_open_instance "phantun_${type}_${cfg}"
 
 	procd_set_param command "/usr/bin/phantun-${type}"
