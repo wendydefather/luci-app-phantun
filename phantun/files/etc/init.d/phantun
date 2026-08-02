@@ -92,6 +92,6 @@ service_triggers() {
 }
 
 reload_service() {
-	stop_service
-	start_service
+	stop
+	start
 }
