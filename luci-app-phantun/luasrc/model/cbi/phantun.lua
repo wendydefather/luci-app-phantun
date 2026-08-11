@@ -203,6 +203,9 @@ local function add_common_fields(s, kind)
 		return v
 	end
 	function o_port.validate(self, value, section)
+		if not value or value == "" then
+			return nil, translate("Local port is required")
+		end
 		local err = find_conflict("local_port", value, section)
 		if err then return nil, err end
 		return value
@@ -215,6 +218,9 @@ local function add_common_fields(s, kind)
 	o_remote.rmempty = false
 	o_remote.placeholder = "203.0.113.1:4567"
 	function o_remote.validate(self, value, section)
+		if not value or value == "" then
+			return nil, translate("Remote address is required (IP:Port)")
+		end
 		if not value:match("^%d+%.%d+%.%d+%.%d+:%d+$") then
 			return nil, translate("Invalid format. Expected IP:Port (e.g. 203.0.113.1:4567)")
 		end
@@ -242,6 +248,9 @@ local function add_common_fields(s, kind)
 		return v
 	end
 	function o_tun.validate(self, value, section)
+		if not value or value == "" then
+			return nil, translate("TUN interface name is required")
+		end
 		if not value:match("^phan%-") then
 			return nil, translate("TUN name must start with 'phan-'")
 		end
