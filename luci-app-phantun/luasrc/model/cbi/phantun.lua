@@ -132,6 +132,61 @@ local function add_common_fields(s)
 end
 
 -- ============================================================================
+-- Auto-fill helpers
+-- Collect all values currently used by every server + client instance for the
+-- given UCI field.  Returns a set-table: { value = true, ... }
+-- ============================================================================
+local function collect_used(field)
+	local used = {}
+	m.uci:foreach("phantun", "server", function(s)
+		if s[field] then used[s[field]] = true end
+	end)
+	m.uci:foreach("phantun", "client", function(s)
+		if s[field] then used[s[field]] = true end
+	end)
+	return used
+end
+
+-- Find the smallest port >= base that is not in the used set.
+local function next_free_port(base)
+	local used = collect_used("local_port")
+	local p = base
+	while used[tostring(p)] do p = p + 1 end
+	return tostring(p)
+end
+
+-- Find the first name phan-<prefix><N> (N = 0, 1, 2, …) not in the used set.
+local function next_free_tun(prefix)
+	local used = collect_used("tun_name")
+	local n = 0
+	while used["phan-" .. prefix .. n] do n = n + 1 end
+	return "phan-" .. prefix .. n
+end
+
+-- Find the first subnet 192.168.<third>.0/24 whose .1 and .2 addresses are
+-- both unused (checked across tun_local and tun_peer).
+-- Searches sequentially from `base`, wraps around to 1 when exceeding 254.
+local function next_free_subnet(base)
+	local used_local = collect_used("tun_local")
+	local used_peer  = collect_used("tun_peer")
+	local third = base
+	local checked = 0
+	while checked < 254 do
+		if third > 254 then third = 1 end  -- wrap around, skip 0 and 255
+		local local_ip = "192.168." .. third .. ".1"
+		local peer_ip  = "192.168." .. third .. ".2"
+		if not used_local[local_ip] and not used_peer[local_ip]
+		   and not used_local[peer_ip] and not used_peer[peer_ip] then
+			return local_ip, peer_ip
+		end
+		third = third + 1
+		checked = checked + 1
+	end
+	-- Exhausted (254 subnets all occupied) — fall back to base values
+	return "192.168." .. base .. ".1", "192.168." .. base .. ".2"
+end
+
+-- ============================================================================
 -- Server section
 -- ============================================================================
 sv_section = m:section(TypedSection, "server",
@@ -143,6 +198,17 @@ sv_section.anonymous = false
 sv_section.extedit   = false
 
 add_common_fields(sv_section)
+
+-- Auto-fill defaults when a new server instance is created.
+function sv_section.create(self, section)
+	local name = TypedSection.create(self, section)
+	local tun_local, tun_peer = next_free_subnet(201)
+	m.uci:set("phantun", name, "local_port", next_free_port(4567))
+	m.uci:set("phantun", name, "tun_name",   next_free_tun("srv"))
+	m.uci:set("phantun", name, "tun_local",  tun_local)
+	m.uci:set("phantun", name, "tun_peer",   tun_peer)
+	return name
+end
 
 -- ============================================================================
 -- Client section
@@ -156,6 +222,17 @@ cl_section.anonymous = false
 cl_section.extedit   = false
 
 add_common_fields(cl_section)
+
+-- Auto-fill defaults when a new client instance is created.
+function cl_section.create(self, section)
+	local name = TypedSection.create(self, section)
+	local tun_local, tun_peer = next_free_subnet(201)
+	m.uci:set("phantun", name, "local_port", next_free_port(4567))
+	m.uci:set("phantun", name, "tun_name",   next_free_tun("cli"))
+	m.uci:set("phantun", name, "tun_local",  tun_local)
+	m.uci:set("phantun", name, "tun_peer",   tun_peer)
+	return name
+end
 
 -- ============================================================================
 -- Post-save: reload the init service
