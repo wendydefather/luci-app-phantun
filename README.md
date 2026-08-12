@@ -19,7 +19,7 @@ OpenWrt LuCI 插件，为 [Phantun](https://github.com/dndx/phantun)（UDP-over-
 
 ```sh
 # 将本仓库克隆到 OpenWrt SDK 的 package 目录
-git clone https://github.com/yourname/luci-app-phantun package/luci-app-phantun
+git clone https://github.com/wendydefather/luci-app-phantun.git
 
 # 更新 feeds 并构建
 ./scripts/feeds update -a
