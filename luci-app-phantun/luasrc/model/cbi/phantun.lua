@@ -213,8 +213,7 @@ local function add_common_fields(s, kind)
 
 	-- ── remote_addr ───────────────────────────────────────────────────────
 	-- No auto-fill: the remote server address must be supplied by the user.
-	local o_remote = s:option(Value, "remote_addr", translate("Remote Address"),
-		translate("Format: <code>IP:Port</code>"))
+	local o_remote = s:option(Value, "remote_addr", translate("Remote Address"))
 	o_remote.rmempty = false
 	o_remote.placeholder = "203.0.113.1:4567"
 	function o_remote.validate(self, value, section)
@@ -228,8 +227,7 @@ local function add_common_fields(s, kind)
 	end
 
 	-- ── tun_name ──────────────────────────────────────────────────────────
-	local o_tun = s:option(Value, "tun_name", translate("TUN Interface Name"),
-		translate("Must start with <code>phan-</code>"))
+	local o_tun = s:option(Value, "tun_name", translate("TUN Interface Name"))
 	o_tun.rmempty   = false
 	o_tun.placeholder = "phan-" .. tun_prefix .. "0"
 
@@ -318,8 +316,7 @@ local function add_common_fields(s, kind)
 	end
 
 	-- ── threads (optional) ────────────────────────────────────────────────
-	local o_threads = s:option(Value, "threads", translate("Worker Threads"),
-		translate("Leave empty to use all CPU cores"))
+	local o_threads = s:option(Value, "threads", translate("Worker Threads(Leave empty to use all CPU cores)"))
 	o_threads.datatype = "uinteger"
 	o_threads.rmempty  = true
 	o_threads.placeholder = translate("auto")
@@ -346,10 +343,10 @@ function sv_section.create(self, section, origin)
 	local stat = AbstractSection.create(self, section)  -- creates the section
 	if stat and section then
 		local tun_local, tun_peer = next_free_subnet(201)
-		self.map.uci:set("phantun", section, "local_port", next_free_port(4567))
-		self.map.uci:set("phantun", section, "tun_name",   next_free_tun("srv"))
-		self.map.uci:set("phantun", section, "tun_local",  tun_local)
-		self.map.uci:set("phantun", section, "tun_peer",   tun_peer)
+		self.map.uci:set("phantun", section, "local_port",  next_free_port(4567))
+		self.map.uci:set("phantun", section, "tun_name",    next_free_tun("srv"))
+		self.map.uci:set("phantun", section, "tun_local",   tun_local)
+		self.map.uci:set("phantun", section, "tun_peer",    tun_peer)
 	end
 	return stat
 end
