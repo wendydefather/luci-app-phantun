@@ -64,8 +64,8 @@ _start_instance() {
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 
-	# Restart on crash, with 5-second back-off
-	procd_set_param respawn "${respawn_threshold:-3600}" "${respawn_timeout:-5}" "${respawn_retry:-5}"
+	# Restart on crash: up to 5 retries with 5 s back-off, max lifetime 1 h
+	procd_set_param respawn 3600 5 5
 
 	procd_close_instance
 
@@ -78,7 +78,19 @@ start_service() {
 	config_foreach _start_instance server "server"
 	config_foreach _start_instance client "client"
 
-	# Apply firewall rules after instances start
+	# Apply firewall rules after instances start.
+	# NOTE: procd starts instances asynchronously, so TUN (phan-*) interfaces
+	# may not exist yet at this point. Retry a few times with a short delay
+	# until at least one phan-* interface is up (or all enabled instances
+	# are already running).
+	local tries=0
+	while [ $tries -lt 10 ]; do
+		if ip -o link show 2>/dev/null | grep -q "^[0-9]*: phan-"; then
+			break
+		fi
+		sleep 1
+		tries=$((tries + 1))
+	done
 	[ -x /etc/phantun/firewall.sh ] && /etc/phantun/firewall.sh insert
 }
 
