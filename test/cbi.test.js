@@ -286,16 +286,37 @@ describe("LuCI CBI conflict detection & auto-allocation", () => {
     assert.equal(cbiPort.cfgvalue("server", "local_port", "wrapPort"), "1025");
   });
 
-  it("triggers async reload in on_after_commit ONLY when phantun is not registered in ubus", () => {
-    const unregistered = loadCbiModel({ ubusRegistered: false });
-    const callsUnreg = unregistered.onAfterCommit();
-    assert.equal(callsUnreg.length, 2);
-    assert.match(callsUnreg[0], /ubus call service list/);
-    assert.equal(callsUnreg[1], "/etc/init.d/phantun reload >/dev/null 2>&1 &");
+  it("registers procd trigger in on_after_save when unregistered, avoids double reload on direct Save & Apply, and falls back with </dev/null", () => {
+    // 1. Direct "Save & Apply" when unregistered: on_after_save registers trigger,
+    //    then on_after_commit sees service is registered and does NOT spawn duplicate reload.
+    const directApply = loadCbiModel({ ubusRegistered: false, registerTriggerSucceeds: true });
+    const saveCalls = directApply.onAfterSave();
+    assert.equal(saveCalls.length, 2);
+    assert.match(saveCalls[0], /ubus call service list/);
+    assert.equal(saveCalls[1], "/etc/init.d/phantun register_trigger </dev/null >/dev/null 2>&1");
 
+    const commitCallsAfterSave = directApply.onAfterCommit();
+    assert.equal(commitCallsAfterSave.length, 1);
+    assert.match(commitCallsAfterSave[0], /ubus call service list/);
+
+    // 2. Fallback: if register_trigger failed (service still unregistered in on_after_commit),
+    //    on_after_commit triggers background reload WITH </dev/null redirection.
+    const fallback = loadCbiModel({ ubusRegistered: false, registerTriggerSucceeds: false });
+    const failedSaveCalls = fallback.onAfterSave();
+    assert.equal(failedSaveCalls.length, 2);
+    assert.match(failedSaveCalls[1], /register_trigger <\/dev\/null >\/dev\/null 2>&1$/);
+    const fallbackCommitCalls = fallback.onAfterCommit();
+    assert.equal(fallbackCommitCalls.length, 2);
+    assert.match(fallbackCommitCalls[0], /ubus call service list/);
+    assert.equal(fallbackCommitCalls[1], "/etc/init.d/phantun reload </dev/null >/dev/null 2>&1 &");
+
+    // 3. Already registered service: neither on_after_save nor on_after_commit calls init script.
     const registered = loadCbiModel({ ubusRegistered: true });
-    const callsReg = registered.onAfterCommit();
-    assert.equal(callsReg.length, 1);
-    assert.match(callsReg[0], /ubus call service list/);
+    const regSaveCalls = registered.onAfterSave();
+    assert.equal(regSaveCalls.length, 1);
+    assert.match(regSaveCalls[0], /ubus call service list/);
+    const regCommitCalls = registered.onAfterCommit();
+    assert.equal(regCommitCalls.length, 1);
+    assert.match(regCommitCalls[0], /ubus call service list/);
   });
 });

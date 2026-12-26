@@ -8,11 +8,12 @@ const { REPO_ROOT, SHELL, runSh, makeTempDir, writeExec } = require("./helpers/s
 
 const INIT_SCRIPT = path.join(REPO_ROOT, "phantun", "files", "etc", "init.d", "phantun");
 
-function buildInitTestHarness(dir, { fw4 = true, instances = [] } = {}) {
+function buildInitTestHarness(dir, { fw4 = true, instances = [], ubusRegistered = false } = {}) {
   const binDir = path.join(dir, "bin");
   const sysNetDir = path.join(dir, "sysnet");
   const runDir = path.join(dir, "run");
   const nftablesDir = path.join(dir, fw4 ? "nftables.d" : "no-nftables-d");
+  const procdLockFile = path.join(dir, "procd.lock");
   fs.mkdirSync(binDir, { recursive: true });
   fs.mkdirSync(sysNetDir, { recursive: true });
   fs.mkdirSync(runDir, { recursive: true });
@@ -36,6 +37,18 @@ printf '%s\\n' "$1" >> "${SHELL.toShellPath(fwLog)}"
     path.join(binDir, "logger"),
     `#!/bin/sh
 printf '%s\\n' "$*" >> "${SHELL.toShellPath(loggerLog)}"
+`
+  );
+  writeExec(
+    path.join(binDir, "ubus"),
+    `#!/bin/sh
+if [ "$1" = "call" ] && [ "$2" = "service" ] && [ "$3" = "list" ]; then
+  if [ "$MOCK_UBUS_REGISTERED" = "1" ]; then
+    printf '{"phantun":{"instances":{}}}\\n'
+  else
+    printf '{}\\n'
+  fi
+fi
 `
   );
   if (fw4) {
@@ -73,13 +86,47 @@ config_foreach() {
     for s in ${sectionsByType.client.join(" ")}; do "$fn" "$s" "$arg"; done
   fi
 }
+procd_lock() {
+  local lock="$PROCD_LOCK_FILE"
+  if command -v flock >/dev/null 2>&1; then
+    exec 1000>"$lock"
+    flock 1000
+  else
+    # Emulate OpenWrt procd_lock (FD 1000) when flock is unavailable (e.g. Git Bash):
+    # block while any other live process still holds FD 1000 open on $lock.
+    local waited=0 fd p target held
+    while [ "$waited" -lt 40 ]; do
+      held=0
+      for fd in /proc/[0-9]*/fd/1000; do
+        [ -L "$fd" ] || continue
+        p="\${fd#/proc/}"
+        p="\${p%%/*}"
+        [ "$p" = "$$" ] && continue
+        target=$(readlink "$fd" 2>/dev/null || true)
+        if [ "$target" = "$lock" ]; then
+          held=1
+          break
+        fi
+      done
+      [ "$held" -eq 0 ] && break
+      sleep 0.2
+      waited=$((waited + 1))
+    done
+    exec 1000>"$lock"
+  fi
+}
+procd_open_service() { printf 'OPEN_SERVICE:%s:%s\\n' "$1" "$2" >> "${SHELL.toShellPath(procdLog)}"; }
+procd_close_service() {
+  service_triggers
+  printf 'CLOSE_SERVICE\\n' >> "${SHELL.toShellPath(procdLog)}"
+}
 procd_open_instance() { printf 'OPEN:%s\\n' "$1" >> "${SHELL.toShellPath(procdLog)}"; }
 procd_set_param() { printf 'SET:%s\\n' "$*" >> "${SHELL.toShellPath(procdLog)}"; }
 procd_append_param() { printf 'APPEND:%s\\n' "$*" >> "${SHELL.toShellPath(procdLog)}"; }
 procd_close_instance() { printf 'CLOSE\\n' >> "${SHELL.toShellPath(procdLog)}"; }
-procd_add_reload_trigger() { :; }
-stop() { stop_service; }
-start() { start_service; }
+procd_add_reload_trigger() { printf 'TRIGGER:%s\\n' "$*" >> "${SHELL.toShellPath(procdLog)}"; }
+stop() { procd_lock; stop_service "$@"; }
+start() { procd_lock; start_service "$@"; }
 `;
 
   const stubFile = path.join(dir, "rc_stub.sh");
@@ -90,20 +137,24 @@ start() { start_service; }
     sysNetDir,
     runDir,
     nftablesDir,
+    procdLockFile,
     mockFw,
     fwLog,
     procdLog,
     loggerLog,
     stubFile,
-    exec(actionShell) {
+    exec(actionShell, extraEnv = {}) {
       const shBin = SHELL.toShellPath(binDir);
       const env = {
+        PROCD_LOCK_FILE: SHELL.toShellPath(procdLockFile),
+        MOCK_UBUS_REGISTERED: ubusRegistered ? "1" : "0",
         PHANTUN_FIREWALL_HELPER: SHELL.toShellPath(mockFw),
         PHANTUN_SYS_NET_DIR: SHELL.toShellPath(sysNetDir),
         PHANTUN_RUN_DIR: SHELL.toShellPath(runDir),
         PHANTUN_NFTABLES_D: SHELL.toShellPath(nftablesDir),
         PHANTUN_IPT_WAIT_TRIES: "2",
         PHANTUN_RELOAD_WAIT_TRIES: "2",
+        ...extraEnv,
       };
       return runSh(
         `PATH="${shBin}:$PATH"; . "${SHELL.toShellPath(stubFile)}"; . "${SHELL.toShellPath(INIT_SCRIPT)}"; ${actionShell}`,
@@ -227,7 +278,7 @@ describe("init.d/phantun lifecycle & validation", () => {
     }
   });
 
-  it("does NOT flush firewall in the middle of fw4 reload_service (no double firewall restart)", () => {
+  it("does NOT flush firewall in the middle of fw4 reload_service or restart (no double firewall restart)", () => {
     const dir = makeTempDir("phantun-init-reload-");
     try {
       const h = buildInitTestHarness(dir, {
@@ -245,10 +296,117 @@ describe("init.d/phantun lifecycle & validation", () => {
           },
         ],
       });
+      let res = h.exec("reload_service");
+      assert.equal(res.status, 0, res.stderr);
+      let fwCalls = fs.readFileSync(h.fwLog, "utf8").trim().split("\n").filter(Boolean);
+      assert.deepEqual(fwCalls, ["insert"]);
+
+      // Manual restart() must reuse reload_service()
+      fs.writeFileSync(h.fwLog, "");
+      res = h.exec("restart");
+      assert.equal(res.status, 0, res.stderr);
+      fwCalls = fs.readFileSync(h.fwLog, "utf8").trim().split("\n").filter(Boolean);
+      assert.deepEqual(fwCalls, ["insert"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("flushes firewall exactly once during fw4 reload_service when all instances are disabled", () => {
+    const dir = makeTempDir("phantun-init-reload-disabled-");
+    try {
+      const h = buildInitTestHarness(dir, {
+        fw4: true,
+        instances: [
+          {
+            name: "srv0",
+            type: "server",
+            enabled: "0",
+            local_port: "4567",
+            remote_addr: "127.0.0.1:4568",
+            tun_name: "phan-srv0",
+            tun_local: "192.168.201.1",
+            tun_peer: "192.168.201.2",
+          },
+        ],
+      });
       const res = h.exec("reload_service");
       assert.equal(res.status, 0, res.stderr);
       const fwCalls = fs.readFileSync(h.fwLog, "utf8").trim().split("\n").filter(Boolean);
-      assert.deepEqual(fwCalls, ["insert"]);
+      assert.deepEqual(fwCalls, ["flush"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("flushes then re-inserts firewall rules during legacy iptables reload_service", () => {
+    const dir = makeTempDir("phantun-init-ipt-reload-");
+    try {
+      const h = buildInitTestHarness(dir, {
+        fw4: false,
+        instances: [
+          {
+            name: "srv0",
+            type: "server",
+            enabled: "1",
+            local_port: "4567",
+            remote_addr: "127.0.0.1:4568",
+            tun_name: "phan-srv0",
+            tun_local: "192.168.201.1",
+            tun_peer: "192.168.201.2",
+          },
+        ],
+      });
+      // Legacy iptables reload_service must NOT set PHANTUN_KEEP_FW=1:
+      // stop flushes first, then start spawns background waiter which applies insert.
+      const res = h.exec("reload_service; sleep 3");
+      assert.equal(res.status, 0, res.stderr);
+      const fwCalls = fs.readFileSync(h.fwLog, "utf8").trim().split("\n").filter(Boolean);
+      assert.deepEqual(fwCalls, ["flush", "insert"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes inherited procd_lock FD 1000 in legacy iptables background waiter so subsequent stop does not block", () => {
+    const dir = makeTempDir("phantun-init-procd-lock-");
+    try {
+      const h = buildInitTestHarness(dir, {
+        fw4: false,
+        instances: [
+          {
+            name: "srv0",
+            type: "server",
+            enabled: "1",
+            local_port: "4567",
+            remote_addr: "127.0.0.1:4568",
+            tun_name: "phan-srv0",
+            tun_local: "192.168.201.1",
+            tun_peer: "192.168.201.2",
+          },
+        ],
+      });
+
+      // Process 1: `start` acquires procd_lock (FD 1000) and spawns a 5s background waiter.
+      const startRes = h.exec("start", { PHANTUN_IPT_WAIT_TRIES: "5" });
+      assert.equal(startRes.status, 0, startRes.stderr);
+
+      const pidFile = path.join(h.runDir, "phantun-fw-wait.pid");
+      assert.equal(fs.existsSync(pidFile), true, "Expected background waiter PID file");
+
+      // Process 2: immediately run `stop`, which acquires procd_lock (FD 1000) BEFORE
+      // calling stop_service/_cancel_fw_wait. If FD 1000 leaked to the background waiter,
+      // `stop` would block for ~5s and the waiter would write back `insert`.
+      const t0 = Date.now();
+      const stopRes = h.exec("stop");
+      const stopMs = Date.now() - t0;
+      assert.equal(stopRes.status, 0, stopRes.stderr);
+      assert.ok(stopMs < 2500, `stop blocked on procd_lock FD 1000 (took ${stopMs}ms)`);
+
+      const fwCalls = fs.readFileSync(h.fwLog, "utf8").trim().split("\n").filter(Boolean);
+      assert.deepEqual(fwCalls, ["flush"]);
+      assert.equal(fs.existsSync(pidFile), false);
+      assert.equal(fs.existsSync(path.join(h.runDir, "phantun-fw-wait.token")), false);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -310,6 +468,62 @@ describe("init.d/phantun lifecycle & validation", () => {
       const fwCalls = fs.readFileSync(h.fwLog, "utf8").trim().split("\n").filter(Boolean);
       assert.deepEqual(fwCalls, ["insert"]);
       assert.match(fs.readFileSync(h.loggerLog, "utf8"), /Timed out waiting for all TUN interfaces/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("registers a trigger-only procd entry via register_trigger only when not already in ubus", () => {
+    const dir1 = makeTempDir("phantun-init-reg-new-");
+    const dir2 = makeTempDir("phantun-init-reg-dup-");
+    try {
+      const h1 = buildInitTestHarness(dir1, { fw4: true, ubusRegistered: false });
+      const r1 = h1.exec("register_trigger");
+      assert.equal(r1.status, 0, r1.stderr);
+      const procd1 = fs.readFileSync(h1.procdLog, "utf8");
+      assert.match(procd1, /OPEN_SERVICE:phantun:\/etc\/init\.d\/phantun/);
+      assert.match(procd1, /TRIGGER:phantun/);
+      assert.match(procd1, /CLOSE_SERVICE/);
+      assert.doesNotMatch(procd1, /OPEN:phantun_/);
+      assert.equal(fs.readFileSync(h1.fwLog, "utf8").trim(), "");
+
+      const h2 = buildInitTestHarness(dir2, { fw4: true, ubusRegistered: true });
+      const r2 = h2.exec("register_trigger");
+      assert.equal(r2.status, 0, r2.stderr);
+      assert.equal(fs.readFileSync(h2.procdLog, "utf8").trim(), "");
+    } finally {
+      fs.rmSync(dir1, { recursive: true, force: true });
+      fs.rmSync(dir2, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes stop_service with independent flock (FD 9) and exports PHANTUN_FW_LOCKED=1 to firewall.sh", () => {
+    const dir = makeTempDir("phantun-init-fwlock-");
+    try {
+      const h = buildInitTestHarness(dir, { fw4: true });
+      const flockLog = path.join(dir, "flock.log");
+      const lockStateLog = path.join(dir, "lock_state.log");
+      fs.writeFileSync(flockLog, "");
+      fs.writeFileSync(lockStateLog, "");
+
+      writeExec(
+        path.join(h.binDir, "flock"),
+        `#!/bin/sh
+printf '%s\\n' "$*" >> "${SHELL.toShellPath(flockLog)}"
+exit 0
+`
+      );
+      writeExec(
+        h.mockFw,
+        `#!/bin/sh
+printf '%s:locked=%s\\n' "$1" "\${PHANTUN_FW_LOCKED:-0}" >> "${SHELL.toShellPath(lockStateLog)}"
+`
+      );
+
+      const res = h.exec("stop_service");
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(fs.readFileSync(flockLog, "utf8").trim(), "9");
+      assert.equal(fs.readFileSync(lockStateLog, "utf8").trim(), "flush:locked=1");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

@@ -543,20 +543,40 @@ function cl_section.create(self, section, origin)
 end
 
 -- ============================================================================
--- Post-commit hook:
--- When phantun is already registered with procd, procd_add_reload_trigger and
--- ucitrack (/usr/share/ucitrack/luci-app-phantun.json) handle reload cleanly.
--- If the service has never been started yet (not present in ubus service list),
--- kick off an asynchronous reload in the background so Save & Apply never
--- silently does nothing and never blocks the HTTP response.
+-- Post-save / Post-commit hooks:
+-- /etc/init.d/phantun uses USE_PROCD=1 with procd_add_reload_trigger "phantun"
+-- (so /etc/init.d/ucitrack skips it). When phantun is already registered in
+-- procd, LuCI's uci.apply -> reload_config fires a single reload cleanly.
+--
+-- If phantun has never been started or was manually stopped (not present in
+-- ubus service list):
+--   1. In on_after_save (triggered by BOTH "Save" + top-bar "Save & Apply"
+--      and direct "Save & Apply"), register a trigger-only procd entry via
+--      `register_trigger` without starting instances yet. When LuCI later
+--      runs uci.apply -> reload_config, procd invokes reload exactly once
+--      (fixing both the "Save then top-bar Apply" path and the double-reload
+--      race on direct "Save & Apply").
+--   2. In on_after_commit, only fall back to an asynchronous background reload
+--      (with </dev/null >/dev/null 2>&1) if procd still has no entry.
 -- ============================================================================
+local function is_service_registered()
+	return luci.sys.call(
+		"ubus call service list '{\"name\":\"phantun\"}' 2>/dev/null | grep -q '\"phantun\"'"
+	) == 0
+end
+
+function m.on_after_save(self)
+	if luci and luci.sys and luci.sys.call then
+		if not is_service_registered() then
+			luci.sys.call("/etc/init.d/phantun register_trigger </dev/null >/dev/null 2>&1")
+		end
+	end
+end
+
 function m.on_after_commit(self)
 	if luci and luci.sys and luci.sys.call then
-		local registered = luci.sys.call(
-			"ubus call service list '{\"name\":\"phantun\"}' 2>/dev/null | grep -q '\"phantun\"'"
-		)
-		if registered ~= 0 then
-			luci.sys.call("/etc/init.d/phantun reload >/dev/null 2>&1 &")
+		if not is_service_registered() then
+			luci.sys.call("/etc/init.d/phantun reload </dev/null >/dev/null 2>&1 &")
 		end
 	end
 end

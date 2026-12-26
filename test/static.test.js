@@ -45,7 +45,7 @@ describe("Static, packaging, i18n, and repo hygiene checks", () => {
     }
   });
 
-  it("validates rpcd ACL and ucitrack JSON files", () => {
+  it("validates rpcd ACL JSON and ensures obsolete ucitrack JSON is removed", () => {
     const aclPath = path.join(REPO_ROOT, "luci-app-phantun", "root", "usr", "share", "rpcd", "acl.d", "luci-app-phantun.json");
     const acl = JSON.parse(fs.readFileSync(aclPath, "utf8"));
     assert.ok(acl["luci-app-phantun"]);
@@ -53,17 +53,57 @@ describe("Static, packaging, i18n, and repo hygiene checks", () => {
     assert.deepEqual(acl["luci-app-phantun"].write.uci, ["phantun"]);
 
     const ucitrackPath = path.join(REPO_ROOT, "luci-app-phantun", "root", "usr", "share", "ucitrack", "luci-app-phantun.json");
-    const ucitrack = JSON.parse(fs.readFileSync(ucitrackPath, "utf8"));
-    assert.deepEqual(ucitrack, { config: "phantun", init: "phantun" });
+    assert.equal(fs.existsSync(ucitrackPath), false, "Obsolete ucitrack JSON should be removed for USE_PROCD=1 init script");
   });
 
-  it("verifies Makefile packaging invariants (SHA256 hashes, versioned PKG_SOURCE, ARM @!SOFT_FLOAT, +luci-compat)", () => {
+  it("verifies Makefile packaging invariants (SHA256 hashes, versioned PKG_SOURCE, static SOFT_FLOAT DEPENDS, +luci-compat)", () => {
     const coreMk = fs.readFileSync(path.join(REPO_ROOT, "phantun", "Makefile"), "utf8");
     const hashes = [...coreMk.matchAll(/PKG_HASH:=([0-9a-f]{64}|skip)/g)].map((m) => m[1]);
     assert.equal(hashes.filter((h) => h !== "skip").length, 8);
     assert.equal(hashes.filter((h) => h === "skip").length, 1);
     assert.match(coreMk, /^PKG_SOURCE:=\$\(PKG_NAME\)-\$\(PKG_VERSION\)-\$\(PHANTUN_ASSET\)$/m);
-    assert.match(coreMk, /@!SOFT_FLOAT/);
+    assert.doesNotMatch(coreMk, /PHANTUN_ARCH_DEPENDS/, "Must not dynamically assign DEPENDS via PHANTUN_ARCH_DEPENDS");
+    assert.match(
+      coreMk,
+      /^\s*DEPENDS:=\+kmod-tun\s+@(?:!SOFT_FLOAT|\(!arm\|\|!SOFT_FLOAT\))$/m,
+      "Expected static Kconfig SOFT_FLOAT dependency in Package/phantun DEPENDS"
+    );
+
+    // Ensure SOFT_FLOAT / @!SOFT_FLOAT is NOT nested inside an ifeq ($(ARCH),arm) conditional block
+    const lines = coreMk.split(/\r?\n/);
+    let inArmBranch = false;
+    let nestDepth = 0;
+    const armBranchLines = [];
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!inArmBranch) {
+        if (/^(?:else\s+)?ifeq\s*\(\$\(ARCH\),arm\)/.test(trimmed)) {
+          inArmBranch = true;
+          nestDepth = 0;
+        }
+      } else {
+        if (/^(?:ifeq|ifneq|ifdef|ifndef)\b/.test(trimmed)) {
+          nestDepth++;
+        } else if (/^else\b/.test(trimmed) && nestDepth === 0) {
+          inArmBranch = false;
+          continue;
+        } else if (/^endif\b/.test(trimmed)) {
+          if (nestDepth === 0) {
+            inArmBranch = false;
+            continue;
+          }
+          nestDepth--;
+        }
+        armBranchLines.push(line);
+      }
+    }
+    assert.ok(armBranchLines.length > 0, "Expected an ifeq ($(ARCH),arm) branch in phantun/Makefile");
+    assert.doesNotMatch(
+      armBranchLines.join("\n"),
+      /SOFT_FLOAT|DEPENDS/,
+      "SOFT_FLOAT / DEPENDS must NOT be nested inside ifeq ($(ARCH),arm)"
+    );
+
     assert.doesNotMatch(coreMk, /^PKG_LICENSE_FILES:=/m);
 
     const luciMk = fs.readFileSync(path.join(REPO_ROOT, "luci-app-phantun", "Makefile"), "utf8");
@@ -73,17 +113,23 @@ describe("Static, packaging, i18n, and repo hygiene checks", () => {
     assert.doesNotMatch(initSh, /PHANTUN_CONF=/);
   });
 
-  it("ensures LF line endings and executable git filemode (100755) on OpenWrt scripts", () => {
-    const tracked = execFileSync("git", ["ls-files"], { cwd: REPO_ROOT, encoding: "utf8" })
+  it("ensures LF line endings in git index and executable git filemode (100755) on OpenWrt scripts", () => {
+    const eolLines = execFileSync("git", ["ls-files", "--eol"], { cwd: REPO_ROOT, encoding: "utf8" })
       .trim()
       .split(/\r?\n/)
       .filter(Boolean);
 
-    for (const rel of tracked) {
-      const full = path.join(REPO_ROOT, rel);
-      if (!fs.existsSync(full)) continue;
-      const buf = fs.readFileSync(full);
-      assert.equal(buf.includes(Buffer.from("\r\n")), false, `CRLF found in ${rel}`);
+    assert.ok(eolLines.length > 0, "Expected tracked files from git ls-files --eol");
+    for (const line of eolLines) {
+      const tabIdx = line.indexOf("\t");
+      assert.ok(tabIdx > 0, `Unexpected git ls-files --eol output: ${line}`);
+      const indexEol = line.slice(0, tabIdx).trim().split(/\s+/)[0];
+      const rel = line.slice(tabIdx + 1);
+      if (indexEol === "i/-text") continue;
+      assert.ok(
+        indexEol === "i/lf" || indexEol === "i/none",
+        `Non-LF line endings in git index for ${rel} (${indexEol})`
+      );
     }
 
     const modes = execFileSync(

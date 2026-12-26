@@ -34,41 +34,51 @@ FW_ZONE="phantun"
 SYS_NET_DIR="${PHANTUN_SYS_NET_DIR:-/sys/class/net}"
 FW_INIT_SCRIPT="${PHANTUN_FW_INIT:-/etc/init.d/firewall}"
 NFTABLES_D_DIR="${PHANTUN_NFTABLES_D:-/etc/nftables.d}"
+RUN_DIR="${PHANTUN_RUN_DIR:-/var/run}"
+FW_LOCK_FILE="${PHANTUN_FW_LOCK_FILE:-${RUN_DIR}/phantun-fw.lock}"
 
-# Enumerate existing phan-* kernel network devices via sysfs (no ip -o needed).
-_get_phan_ifaces() {
-	local p name
-	for p in "${SYS_NET_DIR}/${PREFIX}"*; do
-		[ -e "$p" ] || continue
-		name="${p##*/}"
-		printf '%s\n' "$name"
-	done
+# Serialize insert/flush with an independent flock (FD 9) so concurrent calls
+# (e.g. background legacy iptables waiter vs stop_service) never interleave.
+_with_fw_lock() {
+	if [ "${PHANTUN_FW_LOCKED:-0}" = "1" ] || ! command -v flock >/dev/null 2>&1; then
+		"$@"
+		return $?
+	fi
+	mkdir -p "$(dirname "$FW_LOCK_FILE")" 2>/dev/null || true
+	(
+		flock 9 || exit 1
+		export PHANTUN_FW_LOCKED=1
+		"$@"
+	) 9>"$FW_LOCK_FILE"
 }
 
 # ── iptables path (legacy, non-fw4 systems) ─────────────────────────────────
 _ipt_insert() {
-	local iface
-	_get_phan_ifaces | while IFS= read -r iface; do
+	local p iface rc=0
+	for p in "${SYS_NET_DIR}/${PREFIX}"*; do
+		[ -e "$p" ] || continue
+		iface="${p##*/}"
 		[ -n "$iface" ] || continue
 		iptables -w -C FORWARD -i "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT 2>/dev/null || \
-			iptables -w -I FORWARD -i "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT
+			iptables -w -I FORWARD -i "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT || rc=1
 		iptables -w -C FORWARD -o "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT 2>/dev/null || \
-			iptables -w -I FORWARD -o "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT
+			iptables -w -I FORWARD -o "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT || rc=1
 		iptables -w -C INPUT -i "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT 2>/dev/null || \
-			iptables -w -I INPUT -i "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT
+			iptables -w -I INPUT -i "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT || rc=1
 		iptables -w -C OUTPUT -o "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT 2>/dev/null || \
-			iptables -w -I OUTPUT -o "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT
+			iptables -w -I OUTPUT -o "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT || rc=1
 	done
+	return "$rc"
 }
 
 _ipt_flush() {
 	# Safely remove only rules managed by this helper across FORWARD, INPUT,
 	# and OUTPUT. Parse quoted tokens explicitly so multi-word comments (e.g.
-	# --comment "my phantun rule"), unclosed quotes, or custom rules matching
-	# both -i and -o are never misparsed or deleted.
+	# --comment "my phantun rule"), unclosed quotes, non-phan-* interfaces, or
+	# custom rules matching both -i and -o are never misparsed or deleted.
 	local chain dir iface
 	for chain in FORWARD INPUT OUTPUT; do
-		iptables -w -S "$chain" 2>/dev/null | awk -v target="$CHAIN_COMMENT" -v expected_chain="$chain" '
+		iptables -w -S "$chain" 2>/dev/null | awk -v target="$CHAIN_COMMENT" -v expected_chain="$chain" -v prefix="$PREFIX" '
 			function tokenize(line, out,    i, n, ch, inq, tok, cnt) {
 				cnt = 0; tok = ""; inq = 0; n = length(line)
 				for (i = 1; i <= n; i++) {
@@ -99,6 +109,7 @@ _ipt_flush() {
 				if (ntok != 10) next
 				if (t[1] != "-A" || t[2] != expected_chain) next
 				if (t[3] != "-i" && t[3] != "-o") next
+				if (substr(t[4], 1, length(prefix)) != prefix || length(t[4]) <= length(prefix)) next
 				if (t[5] != "-m" || t[6] != "comment" || t[7] != "--comment") next
 				if (t[8] != target) next
 				if (t[9] != "-j" || t[10] != "ACCEPT") next
@@ -228,16 +239,16 @@ _use_fw4() {
 case "$1" in
 	insert)
 		if _use_fw4; then
-			_fw4_insert
+			_with_fw_lock _fw4_insert
 		else
-			_ipt_insert
+			_with_fw_lock _ipt_insert
 		fi
 		;;
 	flush)
 		if _use_fw4; then
-			_fw4_flush
+			_with_fw_lock _fw4_flush
 		else
-			_ipt_flush
+			_with_fw_lock _ipt_flush
 		fi
 		;;
 	*)

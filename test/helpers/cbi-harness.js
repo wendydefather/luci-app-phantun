@@ -42,6 +42,7 @@ function loadCbiModel(opts = {}) {
     stagedSections = [],
     formValues = {},
     ubusRegistered = true,
+    registerTriggerSucceeds = true,
   } = opts;
 
   const cbiSource = fs.readFileSync(CBI_PATH, "utf8");
@@ -51,6 +52,7 @@ function loadCbiModel(opts = {}) {
   const bootstrap = `
 _G.__sys_calls = {}
 _G.__ubus_registered = ${ubusRegistered ? "true" : "false"}
+_G.__register_trigger_succeeds = ${registerTriggerSucceeds ? "true" : "false"}
 _G.__form_values = ${serializeLua(formValues)}
 
 local function make_cursor(initial_list)
@@ -137,6 +139,13 @@ luci = {
       _G.__sys_calls[#_G.__sys_calls + 1] = cmd
       if cmd:find("ubus call service list", 1, true) then
         return _G.__ubus_registered and 0 or 1
+      end
+      if cmd:find("register_trigger", 1, true) then
+        if _G.__register_trigger_succeeds then
+          _G.__ubus_registered = true
+          return 0
+        end
+        return 1
       end
       return 0
     end,
@@ -300,6 +309,15 @@ return __to_json((function() ${luaExpr} end)())
           tun_local = u:get("phantun", ${serializeLua(section)}, "tun_local"),
           tun_peer = u:get("phantun", ${serializeLua(section)}, "tun_peer"),
         }
+      `);
+    },
+    onAfterSave() {
+      return evalJson(`
+        _G.__sys_calls = {}
+        if _G.__model.on_after_save then
+          _G.__model:on_after_save()
+        end
+        return _G.__sys_calls
       `);
     },
     onAfterCommit() {

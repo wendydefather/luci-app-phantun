@@ -18,6 +18,8 @@ LUCI_PKGARCH:=all
 #   - defining Package/luci-app-phantun
 #   - installing luasrc/ → /usr/lib/lua/luci/
 #   - installing po/    → /usr/lib/lua/luci/i18n/  (as .lmo)
-#   - installing root/  → /  (including rpcd ACL and /usr/share/ucitrack/luci-app-phantun.json)
+#   - installing root/  → /  (rpcd ACL; ucitrack JSON is intentionally omitted
+#     because /etc/init.d/phantun uses USE_PROCD=1 with procd_add_reload_trigger
+#     and /etc/init.d/ucitrack skips procd-managed scripts)
 #   - calling $(eval $(call BuildPackage,...)) automatically
 include $(TOPDIR)/feeds/luci/luci.mk
