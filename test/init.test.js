@@ -594,8 +594,97 @@ printf '%s:locked=%s\\n' "$1" "\${PHANTUN_FW_LOCKED:-0}" >> "${SHELL.toShellPath
     }
   });
 
-  it("clears inherited PHANTUN_FW_LOCKED=1 in background waiter so it still acquires flock, and leaves no stale PID file when TUN is pre-ready", () => {
-    const dir = makeTempDir("phantun-init-ready-env-");
+  it("acquires flock 9 in both parent and waiter when TUN is pre-ready, clears external PHANTUN_FW_LOCKED=1, and leaves no stale PID file", () => {
+    const dir1 = makeTempDir("phantun-init-ready-clean-");
+    const dir2 = makeTempDir("phantun-init-ready-env-");
+    try {
+      const inst = [
+        {
+          name: "srv0",
+          type: "server",
+          enabled: "1",
+          local_port: "4567",
+          remote_addr: "127.0.0.1:4568",
+          tun_name: "phan-srv0",
+          tun_local: "192.168.201.1",
+          tun_peer: "192.168.201.2",
+        },
+      ];
+
+      // 1. Clean environment (NO PHANTUN_FW_LOCKED preset):
+      //    parent acquires flock 9 for _cancel_fw_wait and _spawn_legacy_fw_waiter,
+      //    and background waiter acquires flock 9 for _apply_legacy_fw.
+      const h1 = buildInitTestHarness(dir1, { fw4: false, instances: inst });
+      fs.mkdirSync(path.join(h1.sysNetDir, "phan-srv0"), { recursive: true });
+      const flockLog1 = path.join(dir1, "flock.log");
+      const lockStateLog1 = path.join(dir1, "lock_state.log");
+      fs.writeFileSync(flockLog1, "");
+      fs.writeFileSync(lockStateLog1, "");
+      writeExec(
+        path.join(h1.binDir, "flock"),
+        `#!/bin/sh
+printf '%s\\n' "$*" >> "${SHELL.toShellPath(flockLog1)}"
+exit 0
+`
+      );
+      writeExec(
+        h1.mockFw,
+        `#!/bin/sh
+printf '%s\\n' "$1" >> "${SHELL.toShellPath(h1.fwLog)}"
+printf '%s:locked=%s\\n' "$1" "\${PHANTUN_FW_LOCKED:-0}" >> "${SHELL.toShellPath(lockStateLog1)}"
+`
+      );
+
+      const res1 = h1.exec("start_service; sleep 1");
+      assert.equal(res1.status, 0, res1.stderr);
+      assert.deepEqual(fs.readFileSync(h1.fwLog, "utf8").trim().split("\n").filter(Boolean), ["insert"]);
+      const flockCalls1 = fs.readFileSync(flockLog1, "utf8").trim().split("\n").filter(Boolean);
+      // Expect 3 flock 9 acquisitions: _cancel_fw_wait (parent) + _spawn_legacy_fw_waiter (parent) + _apply_legacy_fw (waiter)
+      assert.deepEqual(flockCalls1, ["9", "9", "9"]);
+      assert.equal(fs.readFileSync(lockStateLog1, "utf8").trim(), "insert:locked=1");
+      assert.equal(fs.existsSync(path.join(h1.runDir, "phantun-fw-wait.pid")), false);
+      assert.equal(fs.existsSync(path.join(h1.runDir, "phantun-fw-wait.token")), false);
+      assert.doesNotMatch(fs.readFileSync(h1.loggerLog, "utf8"), /Timed out/);
+
+      // 2. External environment with PHANTUN_FW_LOCKED=1:
+      //    background waiter must unset PHANTUN_FW_LOCKED and still acquire flock 9.
+      const h2 = buildInitTestHarness(dir2, { fw4: false, instances: inst });
+      fs.mkdirSync(path.join(h2.sysNetDir, "phan-srv0"), { recursive: true });
+      const flockLog2 = path.join(dir2, "flock.log");
+      const lockStateLog2 = path.join(dir2, "lock_state.log");
+      fs.writeFileSync(flockLog2, "");
+      fs.writeFileSync(lockStateLog2, "");
+      writeExec(
+        path.join(h2.binDir, "flock"),
+        `#!/bin/sh
+printf '%s\\n' "$*" >> "${SHELL.toShellPath(flockLog2)}"
+exit 0
+`
+      );
+      writeExec(
+        h2.mockFw,
+        `#!/bin/sh
+printf '%s\\n' "$1" >> "${SHELL.toShellPath(h2.fwLog)}"
+printf '%s:locked=%s\\n' "$1" "\${PHANTUN_FW_LOCKED:-0}" >> "${SHELL.toShellPath(lockStateLog2)}"
+`
+      );
+
+      const res2 = h2.exec("start_service; sleep 1", { PHANTUN_FW_LOCKED: "1" });
+      assert.equal(res2.status, 0, res2.stderr);
+      assert.deepEqual(fs.readFileSync(h2.fwLog, "utf8").trim().split("\n").filter(Boolean), ["insert"]);
+      assert.equal(fs.readFileSync(flockLog2, "utf8").trim(), "9");
+      assert.equal(fs.readFileSync(lockStateLog2, "utf8").trim(), "insert:locked=1");
+      assert.equal(fs.existsSync(path.join(h2.runDir, "phantun-fw-wait.pid")), false);
+      assert.equal(fs.existsSync(path.join(h2.runDir, "phantun-fw-wait.token")), false);
+      assert.doesNotMatch(fs.readFileSync(h2.loggerLog, "utf8"), /Timed out/);
+    } finally {
+      fs.rmSync(dir1, { recursive: true, force: true });
+      fs.rmSync(dir2, { recursive: true, force: true });
+    }
+  });
+
+  it("restores SIGTERM before start in reload_service so background waiter does not inherit SIG_IGN", () => {
+    const dir = makeTempDir("phantun-init-sigterm-");
     try {
       const h = buildInitTestHarness(dir, {
         fw4: false,
@@ -612,39 +701,34 @@ printf '%s:locked=%s\\n' "$1" "\${PHANTUN_FW_LOCKED:-0}" >> "${SHELL.toShellPath
           },
         ],
       });
-      // Pre-create expected TUN interface so waiter finishes immediately without timeout
-      fs.mkdirSync(path.join(h.sysNetDir, "phan-srv0"), { recursive: true });
 
-      const flockLog = path.join(dir, "flock.log");
-      const lockStateLog = path.join(dir, "lock_state.log");
-      fs.writeFileSync(flockLog, "");
-      fs.writeFileSync(lockStateLog, "");
-
-      writeExec(
-        path.join(h.binDir, "flock"),
-        `#!/bin/sh
-printf '%s\\n' "$*" >> "${SHELL.toShellPath(flockLog)}"
-exit 0
-`
+      // Run reload_service with a 10s waiter (phan-srv0 absent in sysfs), then immediately
+      // send SIGTERM to the spawned waiter PID and confirm it exits promptly (did NOT inherit SIG_IGN).
+      const res = h.exec(
+        `reload_service
+pid=$(cat "${SHELL.toShellPath(path.join(h.runDir, "phantun-fw-wait.pid"))}")
+[ -n "$pid" ] || { echo "NO_PID"; exit 11; }
+kill -0 "$pid" 2>/dev/null || { echo "ALREADY_DEAD"; exit 12; }
+kill -TERM "$pid" 2>/dev/null || true
+tries=0
+while kill -0 "$pid" 2>/dev/null && [ "$tries" -lt 20 ]; do
+  sleep 0.1
+  tries=$((tries + 1))
+done
+if kill -0 "$pid" 2>/dev/null; then
+  kill -KILL "$pid" 2>/dev/null || true
+  echo "IGNORED_SIGTERM"
+  exit 13
+fi
+echo "TERMINATED_BY_SIGTERM"
+`,
+        { PHANTUN_IPT_WAIT_TRIES: "10" }
       );
-      writeExec(
-        h.mockFw,
-        `#!/bin/sh
-printf '%s\\n' "$1" >> "${SHELL.toShellPath(h.fwLog)}"
-printf '%s:locked=%s\\n' "$1" "\${PHANTUN_FW_LOCKED:-0}" >> "${SHELL.toShellPath(lockStateLog)}"
-`
-      );
 
-      // Even if external environment passes PHANTUN_FW_LOCKED=1, the background waiter
-      // must unset PHANTUN_FW_LOCKED and acquire flock 9 before invoking firewall.sh insert.
-      const res = h.exec("start_service; sleep 1", { PHANTUN_FW_LOCKED: "1" });
-      assert.equal(res.status, 0, res.stderr);
-      assert.deepEqual(fs.readFileSync(h.fwLog, "utf8").trim().split("\n").filter(Boolean), ["insert"]);
-      assert.equal(fs.readFileSync(flockLog, "utf8").trim(), "9");
-      assert.equal(fs.readFileSync(lockStateLog, "utf8").trim(), "insert:locked=1");
-      assert.equal(fs.existsSync(path.join(h.runDir, "phantun-fw-wait.pid")), false);
-      assert.equal(fs.existsSync(path.join(h.runDir, "phantun-fw-wait.token")), false);
-      assert.doesNotMatch(fs.readFileSync(h.loggerLog, "utf8"), /Timed out/);
+      assert.equal(res.status, 0, `stdout=${res.stdout} stderr=${res.stderr}`);
+      assert.match(res.stdout, /TERMINATED_BY_SIGTERM/);
+      const fwCalls = fs.readFileSync(h.fwLog, "utf8").trim().split("\n").filter(Boolean);
+      assert.deepEqual(fwCalls, ["flush"]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

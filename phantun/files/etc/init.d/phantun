@@ -401,10 +401,10 @@ reload_service() {
 		sleep 1
 		tries=$((tries + 1))
 	done
-	local rc=0
-	start || rc=$?
+	# Restore SIGTERM before start (matching /etc/rc.common) so the legacy
+	# iptables background waiter does not inherit SIG_IGN and ignore kills.
 	trap - TERM
-	return "$rc"
+	start
 }
 
 restart() {

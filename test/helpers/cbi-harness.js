@@ -50,10 +50,18 @@ function loadCbiModel(opts = {}) {
   const L = lauxlib.luaL_newstate();
   lualib.luaL_openlibs(L);
 
+  const registerTriggerRule =
+    typeof registerTriggerSucceeds === "number"
+      ? registerTriggerSucceeds
+      : registerTriggerSucceeds
+      ? 1
+      : 0;
+
   const bootstrap = `
 _G.__sys_calls = {}
 _G.__ubus_registered = ${ubusRegistered ? "true" : "false"}
-_G.__register_trigger_succeeds = ${registerTriggerSucceeds ? "true" : "false"}
+_G.__register_trigger_succeed_on = ${registerTriggerRule}
+_G.__register_trigger_attempts = 0
 _G.__form_values = ${serializeLua(formValues)}
 
 local function make_cursor(initial_list)
@@ -142,7 +150,8 @@ luci = {
         return _G.__ubus_registered and 0 or 1
       end
       if cmd:find("register_trigger", 1, true) then
-        if _G.__register_trigger_succeeds then
+        _G.__register_trigger_attempts = _G.__register_trigger_attempts + 1
+        if _G.__register_trigger_succeed_on > 0 and _G.__register_trigger_attempts >= _G.__register_trigger_succeed_on then
           _G.__ubus_registered = true
           return 0
         end
@@ -339,6 +348,37 @@ return __to_json((function() ${luaExpr} end)())
         end
         return _G.__sys_calls
       `);
+    },
+    /**
+     * Simulates upstream luci-compat cbi.lua Map.parse() Save & Apply hook sequence:
+     * - apply_on_parse == nil (default): runs on_after_save -> on_after_commit only
+     *   (actual uci commit & apply are deferred to frontend XHR; on_after_apply is NOT called).
+     * - apply_on_parse == false or true (synchronous): runs on_after_save ->
+     *   on_after_commit -> on_after_apply.
+     */
+    simulateSaveAndApply() {
+      const res = evalJson(`
+        local function run_hook(name)
+          _G.__sys_calls = {}
+          if _G.__model[name] then
+            _G.__model[name](_G.__model)
+          end
+          return _G.__sys_calls
+        end
+        local res = {
+          save = run_hook("on_after_save"),
+          commit = run_hook("on_after_commit"),
+        }
+        if _G.__model.apply_on_parse ~= nil then
+          res.apply = run_hook("on_after_apply")
+        end
+        return res
+      `);
+      return {
+        save: res.save,
+        commit: res.commit,
+        apply: res.apply ?? null,
+      };
     },
   };
 }

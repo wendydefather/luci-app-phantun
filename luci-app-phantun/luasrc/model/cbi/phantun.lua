@@ -555,12 +555,15 @@ end
 --      `register_trigger` (using `procd_close_service "add"`) without starting
 --      instances yet. When LuCI later runs uci.apply -> reload_config, procd
 --      invokes reload exactly once.
---   2. In luci-compat's default mode (apply_on_parse == nil), CBI only runs
---      uci:save before firing on_after_commit and defers uci commit to the
---      frontend XHR uci.apply; firing reload there would race ahead of commit
---      and read stale config. Only run the fallback reload in on_after_commit
---      when apply_on_parse == false (synchronous commit completed in parse),
---      and also provide an on_after_apply fallback for synchronous apply.
+--   2. In on_after_commit (invoked even in luci-compat's default deferred mode
+--      apply_on_parse == nil BEFORE frontend XHR uci.apply commits to disk,
+--      where on_after_apply is never called by upstream cbi.lua), never start
+--      a background reload; only retry the idempotent `register_trigger` once
+--      if procd still has no entry.
+--   3. In on_after_apply (invoked ONLY in synchronous apply_on_parse == false
+--      or true modes after uci:apply completes), fall back to a single
+--      asynchronous background reload (with </dev/null >/dev/null 2>&1) if
+--      procd still has no entry.
 -- ============================================================================
 local function is_service_registered()
 	return luci.sys.call(
@@ -568,7 +571,7 @@ local function is_service_registered()
 	) == 0
 end
 
-function m.on_after_save(self)
+local function ensure_trigger_registered()
 	if luci and luci.sys and luci.sys.call then
 		if not is_service_registered() then
 			luci.sys.call("/etc/init.d/phantun register_trigger </dev/null >/dev/null 2>&1")
@@ -576,15 +579,12 @@ function m.on_after_save(self)
 	end
 end
 
+function m.on_after_save(self)
+	ensure_trigger_registered()
+end
+
 function m.on_after_commit(self)
-	if self.apply_on_parse ~= false then
-		return
-	end
-	if luci and luci.sys and luci.sys.call then
-		if not is_service_registered() then
-			luci.sys.call("/etc/init.d/phantun reload </dev/null >/dev/null 2>&1 &")
-		end
-	end
+	ensure_trigger_registered()
 end
 
 function m.on_after_apply(self)
