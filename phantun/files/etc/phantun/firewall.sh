@@ -16,6 +16,12 @@
 # using 'list device phan-*' (matching kernel device names directly rather
 # than UCI network names).
 #
+# NOTE on UCI commit scope: OpenWrt's 'uci commit firewall' commits all staged
+# delta under the 'firewall' package. To minimize impact on unrelated staged
+# firewall edits, _fw4_insert and _fw4_flush are idempotent and skip both
+# 'uci commit firewall' and '/etc/init.d/firewall restart' when the desired
+# state is already active.
+#
 # NOTE on NAT: this helper only permits INPUT/OUTPUT/FORWARD traffic on
 # phan-* TUN interfaces. Phantun deployments typically also require NAT
 # rules (DNAT on the server for incoming TCP -> tun_peer, or MASQUERADE on
@@ -25,11 +31,14 @@
 PREFIX="phan-"
 CHAIN_COMMENT="phantun"
 FW_ZONE="phantun"
+SYS_NET_DIR="${PHANTUN_SYS_NET_DIR:-/sys/class/net}"
+FW_INIT_SCRIPT="${PHANTUN_FW_INIT:-/etc/init.d/firewall}"
+NFTABLES_D_DIR="${PHANTUN_NFTABLES_D:-/etc/nftables.d}"
 
 # Enumerate existing phan-* kernel network devices via sysfs (no ip -o needed).
 _get_phan_ifaces() {
 	local p name
-	for p in /sys/class/net/"${PREFIX}"*; do
+	for p in "${SYS_NET_DIR}/${PREFIX}"*; do
 		[ -e "$p" ] || continue
 		name="${p##*/}"
 		printf '%s\n' "$name"
@@ -41,43 +50,63 @@ _ipt_insert() {
 	local iface
 	_get_phan_ifaces | while IFS= read -r iface; do
 		[ -n "$iface" ] || continue
-		iptables -C FORWARD -i "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT 2>/dev/null || \
-			iptables -I FORWARD -i "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT
-		iptables -C FORWARD -o "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT 2>/dev/null || \
-			iptables -I FORWARD -o "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT
-		iptables -C INPUT -i "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT 2>/dev/null || \
-			iptables -I INPUT -i "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT
+		iptables -w -C FORWARD -i "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT 2>/dev/null || \
+			iptables -w -I FORWARD -i "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT
+		iptables -w -C FORWARD -o "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT 2>/dev/null || \
+			iptables -w -I FORWARD -o "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT
+		iptables -w -C INPUT -i "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT 2>/dev/null || \
+			iptables -w -I INPUT -i "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT
+		iptables -w -C OUTPUT -o "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT 2>/dev/null || \
+			iptables -w -I OUTPUT -o "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT
 	done
 }
 
 _ipt_flush() {
-	# Safely remove only rules whose --comment value matches $CHAIN_COMMENT
-	# exactly, avoiding unquoted word-splitting on iptables-save output.
+	# Safely remove only rules managed by this helper across FORWARD, INPUT,
+	# and OUTPUT. Parse quoted tokens explicitly so multi-word comments (e.g.
+	# --comment "my phantun rule"), unclosed quotes, or custom rules matching
+	# both -i and -o are never misparsed or deleted.
 	local chain dir iface
-	for chain in FORWARD INPUT; do
-		iptables -S "$chain" 2>/dev/null | awk -v target="$CHAIN_COMMENT" '
-			$1 == "-A" {
-				dir = ""; iface = ""; comment_ok = 0
-				for (i = 3; i <= NF; i++) {
-					if (($i == "-i" || $i == "-o") && i + 1 <= NF) {
-						dir = $i
-						iface = $(i + 1)
-					}
-					if ($i == "--comment" && i + 1 <= NF) {
-						val = $(i + 1)
-						gsub(/^"|"$/, "", val)
-						if (val == target) {
-							comment_ok = 1
+	for chain in FORWARD INPUT OUTPUT; do
+		iptables -w -S "$chain" 2>/dev/null | awk -v target="$CHAIN_COMMENT" -v expected_chain="$chain" '
+			function tokenize(line, out,    i, n, ch, inq, tok, cnt) {
+				cnt = 0; tok = ""; inq = 0; n = length(line)
+				for (i = 1; i <= n; i++) {
+					ch = substr(line, i, 1)
+					if (inq) {
+						if (ch == "\"") {
+							inq = 0
+						} else {
+							tok = tok ch
 						}
+					} else if (ch == "\"") {
+						inq = 1
+					} else if (ch == " " || ch == "\t") {
+						if (tok != "") {
+							out[++cnt] = tok
+							tok = ""
+						}
+					} else {
+						tok = tok ch
 					}
 				}
-				if (comment_ok && dir != "" && iface != "") {
-					print dir, iface
-				}
+				if (inq) return -1
+				if (tok != "") out[++cnt] = tok
+				return cnt
+			}
+			{
+				ntok = tokenize($0, t)
+				if (ntok != 10) next
+				if (t[1] != "-A" || t[2] != expected_chain) next
+				if (t[3] != "-i" && t[3] != "-o") next
+				if (t[5] != "-m" || t[6] != "comment" || t[7] != "--comment") next
+				if (t[8] != target) next
+				if (t[9] != "-j" || t[10] != "ACCEPT") next
+				print t[3], t[4]
 			}
 		' | while read -r dir iface; do
 			[ -n "$dir" ] && [ -n "$iface" ] || continue
-			iptables -D "$chain" "$dir" "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT 2>/dev/null || true
+			iptables -w -D "$chain" "$dir" "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT 2>/dev/null || true
 		done
 	done
 }
@@ -108,7 +137,7 @@ _fw4_live_has_zone() {
 _fw4_reload() {
 	# $1 = "expect"  -> zone must exist in live ruleset (insert path)
 	# $1 = "absent"  -> zone must NOT exist (flush path)
-	if ! /etc/init.d/firewall restart; then
+	if ! "$FW_INIT_SCRIPT" restart; then
 		logger -t phantun -p daemon.err \
 			"firewall restart FAILED after phantun zone change — running ruleset is stale, check /etc/config/firewall"
 		return 1
@@ -168,6 +197,7 @@ _fw4_insert() {
 	uci -q delete "firewall.${FW_ZONE}.network"
 	uci -q delete "firewall.${FW_ZONE}.device"
 	uci add_list "firewall.${FW_ZONE}.device=${PREFIX}*"
+	# Commits the firewall UCI package (only reached when state actually changed).
 	uci commit firewall
 
 	_fw4_reload expect
@@ -192,7 +222,7 @@ _fw4_flush() {
 
 # ── Dispatch ────────────────────────────────────────────────────────────────
 _use_fw4() {
-	command -v nft >/dev/null 2>&1 && [ -d /etc/nftables.d ]
+	command -v nft >/dev/null 2>&1 && [ -d "$NFTABLES_D_DIR" ]
 }
 
 case "$1" in

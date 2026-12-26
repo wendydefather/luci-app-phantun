@@ -20,10 +20,12 @@ PKG_LICENSE:=Apache-2.0
 # Each upstream zip contains two binaries: phantun_client and phantun_server.
 # NOTE:
 #   - ARM prebuilt assets use hard-float (musleabihf); soft-float ARM targets
-#     must compile phantun from source instead.
+#     are excluded via @!SOFT_FLOAT and must compile phantun from source.
 #   - MIPS/MIPSEL/MIPS64 prebuilt assets use upstream _nightly musl builds;
 #     targets without FPU support may require compiling from source.
 # ---------------------------------------------------------------------------
+
+PHANTUN_ARCH_DEPENDS:=
 
 ifeq ($(ARCH),x86_64)
   PHANTUN_TRIPLE:=x86_64-unknown-linux-musl
@@ -38,6 +40,7 @@ else ifeq ($(ARCH),i386)
   PHANTUN_ASSET:=phantun_$(PHANTUN_TRIPLE).zip
   PKG_HASH:=46f57319cb8026c4fe8805fb9b8c84918a358b361a0b5f87b9bc1e1a650cc2e5
 else ifeq ($(ARCH),arm)
+  PHANTUN_ARCH_DEPENDS:=@!SOFT_FLOAT
   ifeq ($(CONFIG_arm_v7),y)
     PHANTUN_TRIPLE:=armv7-unknown-linux-musleabihf
     PHANTUN_ASSET:=phantun_$(PHANTUN_TRIPLE).zip
@@ -82,7 +85,7 @@ define Package/phantun
   CATEGORY:=Network
   TITLE:=Phantun — UDP-over-TCP tunnel
   URL:=https://github.com/dndx/phantun
-  DEPENDS:=+kmod-tun
+  DEPENDS:=+kmod-tun $(PHANTUN_ARCH_DEPENDS)
 endef
 
 define Package/phantun/description

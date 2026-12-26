@@ -18,5 +18,6 @@ LUCI_PKGARCH:=all
 #   - defining Package/luci-app-phantun
 #   - installing luasrc/ → /usr/lib/lua/luci/
 #   - installing po/    → /usr/lib/lua/luci/i18n/  (as .lmo)
+#   - installing root/  → /  (including rpcd ACL and /usr/share/ucitrack/luci-app-phantun.json)
 #   - calling $(eval $(call BuildPackage,...)) automatically
 include $(TOPDIR)/feeds/luci/luci.mk

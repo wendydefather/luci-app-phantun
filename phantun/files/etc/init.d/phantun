@@ -7,37 +7,105 @@ USE_PROCD=1
 START=99
 STOP=10
 
-PHANTUN_CONF=/etc/config/phantun
-FIREWALL_HELPER=/etc/phantun/firewall.sh
+FIREWALL_HELPER="${PHANTUN_FIREWALL_HELPER:-/etc/phantun/firewall.sh}"
+SYS_NET_DIR="${PHANTUN_SYS_NET_DIR:-/sys/class/net}"
+NFTABLES_D_DIR="${PHANTUN_NFTABLES_D:-/etc/nftables.d}"
+RUN_DIR="${PHANTUN_RUN_DIR:-/var/run}"
+FW_WAIT_PID_FILE="${RUN_DIR}/phantun-fw-wait.pid"
+FW_WAIT_TOKEN_FILE="${RUN_DIR}/phantun-fw-wait.token"
+IPT_WAIT_TRIES="${PHANTUN_IPT_WAIT_TRIES:-15}"
+RELOAD_WAIT_TRIES="${PHANTUN_RELOAD_WAIT_TRIES:-5}"
 
 STARTED_COUNT=0
 EXPECTED_TUNS=""
+PHANTUN_KEEP_FW=0
 
 # ---------------------------------------------------------------------------
 # _use_fw4: returns 0 if system runs fw4/nftables
 # ---------------------------------------------------------------------------
 _use_fw4() {
-	command -v nft >/dev/null 2>&1 && [ -d /etc/nftables.d ]
+	command -v nft >/dev/null 2>&1 && [ -d "$NFTABLES_D_DIR" ]
+}
+
+# ---------------------------------------------------------------------------
+# Validation helpers (aligned with LuCI CBI & README constraints)
+# ---------------------------------------------------------------------------
+_is_valid_port() {
+	local p="$1"
+	case "$p" in
+		''|*[!0-9]*|0*) return 1 ;;
+	esac
+	[ "$p" -ge 1 ] && [ "$p" -le 65535 ]
+}
+
+_is_valid_ipv4() {
+	local ip="$1"
+	local old_ifs="$IFS"
+	local count=0 oct
+	case "$ip" in
+		.*|*.|*..*|*[!0-9.]*) return 1 ;;
+	esac
+	IFS='.'
+	set -- $ip
+	IFS="$old_ifs"
+	[ "$#" -eq 4 ] || return 1
+	for oct in "$@"; do
+		case "$oct" in
+			''|*[!0-9]*) return 1 ;;
+			0?*) return 1 ;;
+		esac
+		[ "$oct" -ge 0 ] && [ "$oct" -le 255 ] || return 1
+		count=$((count + 1))
+	done
+	[ "$count" -eq 4 ]
+}
+
+_is_valid_ipv4_port() {
+	local addr="$1"
+	local ip port
+	case "$addr" in
+		*:*:*) return 1 ;;
+		*:*)
+			ip="${addr%%:*}"
+			port="${addr#*:}"
+			_is_valid_ipv4 "$ip" && _is_valid_port "$port"
+			;;
+		*) return 1 ;;
+	esac
+}
+
+# ---------------------------------------------------------------------------
+# Background iptables wait-process lifecycle management
+# ---------------------------------------------------------------------------
+_cancel_fw_wait() {
+	local old_pid
+	if [ -f "$FW_WAIT_PID_FILE" ]; then
+		old_pid=$(cat "$FW_WAIT_PID_FILE" 2>/dev/null || true)
+		if [ -n "$old_pid" ]; then
+			kill "$old_pid" 2>/dev/null || true
+		fi
+	fi
+	rm -f "$FW_WAIT_PID_FILE" "$FW_WAIT_TOKEN_FILE"
 }
 
 # ---------------------------------------------------------------------------
 # _all_expected_tuns_ready <tun_list>
-#   Checks whether every expected TUN interface exists in /sys/class/net.
+#   Checks whether every expected TUN interface exists in sysfs.
 # ---------------------------------------------------------------------------
 _all_expected_tuns_ready() {
 	local tun
 	for tun in $1; do
-		[ -e "/sys/class/net/${tun}" ] || return 1
+		[ -e "${SYS_NET_DIR}/${tun}" ] || return 1
 	done
 	return 0
 }
 
 # ---------------------------------------------------------------------------
-# _has_any_phan_tun: returns 0 if any /sys/class/net/phan-* device exists
+# _has_any_phan_tun: returns 0 if any phan-* device exists in sysfs
 # ---------------------------------------------------------------------------
 _has_any_phan_tun() {
 	local p
-	for p in /sys/class/net/phan-*; do
+	for p in "${SYS_NET_DIR}"/phan-*; do
 		[ -e "$p" ] && return 0
 	done
 	return 1
@@ -73,9 +141,42 @@ _start_instance() {
 		return 1
 	fi
 
-	# Validate tun_name prefix, character set, and Linux IFNAMSIZ (<=15) limit
+	# Validate local_port and remote_addr formats
+	if [ "$type" = "client" ]; then
+		if ! _is_valid_port "$local_port" && ! _is_valid_ipv4_port "$local_port"; then
+			logger -t phantun -p daemon.err \
+				"Instance '$cfg' ($type): invalid local_port '$local_port', skipping."
+			return 1
+		fi
+	else
+		if ! _is_valid_port "$local_port"; then
+			logger -t phantun -p daemon.err \
+				"Instance '$cfg' ($type): invalid local_port '$local_port', skipping."
+			return 1
+		fi
+	fi
+
+	if ! _is_valid_ipv4_port "$remote_addr"; then
+		logger -t phantun -p daemon.err \
+			"Instance '$cfg' ($type): invalid remote_addr '$remote_addr', skipping."
+		return 1
+	fi
+
+	# Validate tun_local and tun_peer
+	if ! _is_valid_ipv4 "$tun_local" || ! _is_valid_ipv4 "$tun_peer"; then
+		logger -t phantun -p daemon.err \
+			"Instance '$cfg' ($type): invalid tun_local/tun_peer ('$tun_local'/'$tun_peer'), skipping."
+		return 1
+	fi
+	if [ "$tun_local" = "$tun_peer" ]; then
+		logger -t phantun -p daemon.err \
+			"Instance '$cfg' ($type): tun_local and tun_peer must differ ('$tun_local'), skipping."
+		return 1
+	fi
+
+	# Validate tun_name prefix, non-empty suffix, character set, and IFNAMSIZ (<=15)
 	case "$tun_name" in
-		phan-*)
+		phan-?*)
 			if [ "${#tun_name}" -gt 15 ]; then
 				logger -t phantun -p daemon.err \
 					"Instance '$cfg' ($type): tun_name '$tun_name' exceeds 15 characters, skipping."
@@ -91,7 +192,16 @@ _start_instance() {
 			;;
 		*)
 			logger -t phantun -p daemon.err \
-				"Instance '$cfg' ($type): tun_name '$tun_name' must start with 'phan-', skipping."
+				"Instance '$cfg' ($type): tun_name '$tun_name' must start with 'phan-' and have a suffix, skipping."
+			return 1
+			;;
+	esac
+
+	# Reject duplicate tun_name across enabled instances
+	case " ${EXPECTED_TUNS} " in
+		*" ${tun_name} "*)
+			logger -t phantun -p daemon.err \
+				"Instance '$cfg' ($type): duplicate tun_name '$tun_name', skipping."
 			return 1
 			;;
 	esac
@@ -152,6 +262,8 @@ _start_instance() {
 }
 
 start_service() {
+	_cancel_fw_wait
+
 	STARTED_COUNT=0
 	EXPECTED_TUNS=""
 
@@ -176,22 +288,58 @@ start_service() {
 		# Legacy iptables requires concrete interface names. Because procd only
 		# spawns instances AFTER start_service returns, wait asynchronously in
 		# the background until all expected TUN interfaces appear in sysfs.
+		# Track PID & token so stop_service / subsequent start_service cleanly
+		# cancels stale waiters and prevents race write-backs.
+		mkdir -p "$RUN_DIR" 2>/dev/null || true
+		local token="$$.$(date +%s 2>/dev/null || echo 0).${STARTED_COUNT}"
+		printf '%s\n' "$token" > "$FW_WAIT_TOKEN_FILE"
 		(
 			expected="$EXPECTED_TUNS"
 			tries=0
-			while [ "$tries" -lt 15 ]; do
+			ready=0
+			while [ "$tries" -lt "$IPT_WAIT_TRIES" ]; do
+				if [ ! -f "$FW_WAIT_TOKEN_FILE" ] || [ "$(cat "$FW_WAIT_TOKEN_FILE" 2>/dev/null)" != "$token" ]; then
+					exit 0
+				fi
 				if _all_expected_tuns_ready "$expected"; then
+					ready=1
 					break
 				fi
 				sleep 1
 				tries=$((tries + 1))
 			done
-			"$FIREWALL_HELPER" insert
+
+			# Re-check token immediately before writing firewall rules
+			if [ ! -f "$FW_WAIT_TOKEN_FILE" ] || [ "$(cat "$FW_WAIT_TOKEN_FILE" 2>/dev/null)" != "$token" ]; then
+				exit 0
+			fi
+
+			if [ "$ready" -eq 0 ]; then
+				logger -t phantun -p daemon.warn \
+					"Timed out waiting for all TUN interfaces (${expected}); applying iptables rules for ready interfaces."
+			fi
+
+			if ! "$FIREWALL_HELPER" insert; then
+				logger -t phantun -p daemon.err \
+					"Failed to apply iptables firewall rules for phantun."
+			fi
+
+			if [ -f "$FW_WAIT_TOKEN_FILE" ] && [ "$(cat "$FW_WAIT_TOKEN_FILE" 2>/dev/null)" = "$token" ]; then
+				rm -f "$FW_WAIT_PID_FILE" "$FW_WAIT_TOKEN_FILE"
+			fi
 		) >/dev/null 2>&1 &
+		printf '%s\n' "$!" > "$FW_WAIT_PID_FILE"
 	fi
 }
 
 stop_service() {
+	_cancel_fw_wait
+	# During an fw4 reload, keep firewall.phantun in place across stop->start
+	# to avoid restarting the firewall twice. If all instances are disabled,
+	# start_service() will flush the zone cleanly.
+	if [ "$PHANTUN_KEEP_FW" = "1" ] && _use_fw4; then
+		return 0
+	fi
 	# Flush phantun-specific firewall rules on stop
 	[ -x "$FIREWALL_HELPER" ] && "$FIREWALL_HELPER" flush
 }
@@ -201,11 +349,18 @@ service_triggers() {
 }
 
 reload_service() {
+	if _use_fw4; then
+		PHANTUN_KEEP_FW=1
+	else
+		PHANTUN_KEEP_FW=0
+	fi
 	stop
+	PHANTUN_KEEP_FW=0
+
 	# Wait briefly for old TUN devices to tear down so reload does not mistake
 	# dying phan-* interfaces from previous instances for newly created ones.
 	local tries=0
-	while [ "$tries" -lt 5 ]; do
+	while [ "$tries" -lt "$RELOAD_WAIT_TRIES" ]; do
 		_has_any_phan_tun || break
 		sleep 1
 		tries=$((tries + 1))

@@ -54,11 +54,28 @@ local function is_valid_ipv4_port(addr)
 	return is_valid_ipv4(ip) and is_valid_port(port)
 end
 
--- Extract the numeric port from either "4567" or "IP:4567".
+local function is_valid_tun_name(name)
+	if type(name) ~= "string" or name == "" then return false end
+	if #name > 15 then return false end
+	return name:match("^phan%-[A-Za-z0-9_%-]+$") ~= nil
+end
+
+-- Extract and normalize the numeric port (stripping leading zeros) from either
+-- "4567" or "IP:4567".
 local function extract_port(val)
 	if type(val) ~= "string" or val == "" then return nil end
 	local port = val:match(":(%d+)$") or val:match("^(%d+)$")
-	return port
+	if not port then return nil end
+	local n = tonumber(port)
+	if not n then return nil end
+	return tostring(n)
+end
+
+local function is_valid_listen_for_type(val, stype)
+	if stype == "client" then
+		return is_valid_port(val) or is_valid_ipv4_port(val)
+	end
+	return is_valid_port(val)
 end
 
 -- ============================================================================
@@ -74,17 +91,21 @@ end
 
 -- Read the effective value of (section, field):
 --   1. If the section is marked for removal in this POST, treat as nil.
---   2. Prefer the submitted HTTP form value when present (prevents ghost
---      conflicts when swapping/editing multiple rows in a single submit).
---   3. Fall back to the map's UCI cursor.
-local function get_effective_value(section, field, fallback_section_tbl)
+--   2. Prefer the submitted HTTP form value when present AND valid (according
+--      to optional is_valid_fn). If another row submitted an invalid value,
+--      fall back to its persisted UCI value so an invalid edit cannot mask
+--      a conflict against the still-committed value.
+--   3. Fall back to the map's UCI cursor, then staged fallback table.
+local function get_effective_value(section, field, fallback_section_tbl, is_valid_fn)
 	if is_section_removed(section) then
 		return nil
 	end
 	if luci and luci.http then
 		local fv = luci.http.formvalue("cbid.phantun." .. section .. "." .. field)
 		if fv ~= nil then
-			return fv
+			if not is_valid_fn or is_valid_fn(fv) then
+				return fv
+			end
 		end
 	end
 	local mv = m.uci:get("phantun", section, field)
@@ -128,11 +149,12 @@ end
 
 -- Collect all values currently used for `field` across existing instances
 -- (using effective values) plus any per-Map pending allocations.
-local function collect_used(field, extra_alloc_map, exclude_section, transform)
+local function collect_used(field, extra_alloc_map, exclude_section, transform, validator_factory)
 	local used = {}
 	for _, inst in ipairs(list_all_instances()) do
 		if inst.name ~= exclude_section then
-			local v = get_effective_value(inst.name, field, inst.raw)
+			local vfn = validator_factory and validator_factory(inst.stype) or nil
+			local v = get_effective_value(inst.name, field, inst.raw, vfn)
 			if v and v ~= "" then
 				if transform then v = transform(v) end
 				if v and v ~= "" then used[v] = true end
@@ -164,12 +186,26 @@ local function next_free_port(section, base)
 	if section and m._alloc.port[section] then
 		return m._alloc.port[section]
 	end
-	local used = collect_used("local_port", m._alloc.port, section, extract_port)
-	local p = base
-	while used[tostring(p)] and p < 65535 do
-		p = p + 1
+	local used = collect_used("local_port", m._alloc.port, section, extract_port,
+		function(stype)
+			return function(v) return is_valid_listen_for_type(v, stype) end
+		end)
+	local chosen = nil
+	for p = base, 65535 do
+		if not used[tostring(p)] then
+			chosen = tostring(p)
+			break
+		end
 	end
-	local res = tostring(p)
+	if not chosen then
+		for p = 1024, base - 1 do
+			if not used[tostring(p)] then
+				chosen = tostring(p)
+				break
+			end
+		end
+	end
+	local res = chosen or tostring(base)
 	if section then m._alloc.port[section] = res end
 	return res
 end
@@ -178,7 +214,8 @@ local function next_free_tun(section, prefix)
 	if section and m._alloc.tun[section] then
 		return m._alloc.tun[section]
 	end
-	local used = collect_used("tun_name", m._alloc.tun, section)
+	local used = collect_used("tun_name", m._alloc.tun, section, nil,
+		function() return is_valid_tun_name end)
 	local n = 0
 	while used["phan-" .. prefix .. n] do
 		n = n + 1
@@ -192,8 +229,9 @@ local function next_free_subnet(section, base)
 	if section and m._alloc.subnet[section] then
 		return m._alloc.subnet[section][1], m._alloc.subnet[section][2]
 	end
-	local used_local = collect_used("tun_local", m._alloc.subnet, section)
-	local used_peer  = collect_used("tun_peer",  m._alloc.subnet, section)
+	local ip_validator_factory = function() return is_valid_ipv4 end
+	local used_local = collect_used("tun_local", m._alloc.subnet, section, nil, ip_validator_factory)
+	local used_peer  = collect_used("tun_peer",  m._alloc.subnet, section, nil, ip_validator_factory)
 	local third = base
 	local checked = 0
 	while checked < 254 do
@@ -218,8 +256,9 @@ end
 -- ============================================================================
 -- Conflict detection helpers
 -- Checks uniqueness across ALL server and client instances using effective
--- (submitted form -> m.uci -> staged) values so edits/swaps within one submit
--- never cause false ghost conflicts.
+-- (valid submitted form -> m.uci -> staged) values so valid edits/swaps within
+-- one submit never cause false ghost conflicts, while invalid edits on another
+-- row cannot mask conflicts against its persisted UCI value.
 -- ============================================================================
 
 local function format_conflict(field_label, inst)
@@ -231,7 +270,7 @@ local function format_conflict(field_label, inst)
 		field_label, inst.name)
 end
 
-local function find_conflict(fields, value, current_section, field_label, transform)
+local function find_conflict(fields, value, current_section, field_label, transform, validator_factory)
 	if value == nil or value == "" then return nil end
 	local target = transform and transform(value) or value
 	if not target or target == "" then return nil end
@@ -241,8 +280,9 @@ local function find_conflict(fields, value, current_section, field_label, transf
 
 	for _, inst in ipairs(list_all_instances()) do
 		if inst.name ~= current_section then
+			local vfn = validator_factory and validator_factory(inst.stype) or nil
 			for _, f in ipairs(field_list) do
-				local other = get_effective_value(inst.name, f, inst.raw)
+				local other = get_effective_value(inst.name, f, inst.raw, vfn)
 				if other and other ~= "" then
 					local norm_other = transform and transform(other) or other
 					if norm_other == target then
@@ -306,7 +346,10 @@ local function add_common_fields(s, kind)
 				return nil, translate("Invalid port number (1-65535)")
 			end
 		end
-		local err = find_conflict("local_port", value, section, "local_port", extract_port)
+		local err = find_conflict("local_port", value, section, "local_port", extract_port,
+			function(stype)
+				return function(v) return is_valid_listen_for_type(v, stype) end
+			end)
 		if err then return nil, err end
 		return value
 	end
@@ -354,10 +397,11 @@ local function add_common_fields(s, kind)
 		if #value > 15 then
 			return nil, translate("TUN name must not exceed 15 characters (Linux kernel limit)")
 		end
-		if not value:match("^phan%-[A-Za-z0-9_%-]+$") then
+		if not is_valid_tun_name(value) then
 			return nil, translate("TUN name may only contain letters, digits, '-' and '_'")
 		end
-		local err = find_conflict("tun_name", value, section, "tun_name")
+		local err = find_conflict("tun_name", value, section, "tun_name", nil,
+			function() return is_valid_tun_name end)
 		if err then return nil, err end
 		return value
 	end
@@ -387,11 +431,12 @@ local function add_common_fields(s, kind)
 		if not value or value == "" or not is_valid_ipv4(value) then
 			return nil, translate("Invalid IPv4 address")
 		end
-		local same_peer = get_effective_value(section, "tun_peer")
+		local same_peer = get_effective_value(section, "tun_peer", nil, is_valid_ipv4)
 		if same_peer and same_peer == value then
 			return nil, translate("TUN Local IP and TUN Peer IP must be different")
 		end
-		local err = find_conflict({ "tun_local", "tun_peer" }, value, section, "tun_local")
+		local err = find_conflict({ "tun_local", "tun_peer" }, value, section, "tun_local", nil,
+			function() return is_valid_ipv4 end)
 		if err then return nil, err end
 		return value
 	end
@@ -422,18 +467,19 @@ local function add_common_fields(s, kind)
 		if not value or value == "" or not is_valid_ipv4(value) then
 			return nil, translate("Invalid IPv4 address")
 		end
-		local same_local = get_effective_value(section, "tun_local")
+		local same_local = get_effective_value(section, "tun_local", nil, is_valid_ipv4)
 		if same_local and same_local == value then
 			return nil, translate("TUN Local IP and TUN Peer IP must be different")
 		end
-		local err = find_conflict({ "tun_local", "tun_peer" }, value, section, "tun_peer")
+		local err = find_conflict({ "tun_local", "tun_peer" }, value, section, "tun_peer", nil,
+			function() return is_valid_ipv4 end)
 		if err then return nil, err end
 		return value
 	end
 
 	-- ── threads (optional) ────────────────────────────────────────────────
 	local o_threads = s:option(Value, "threads", translate("Worker Threads"))
-	o_threads.datatype    = "min(1)"
+	o_threads.datatype    = "and(uinteger,min(1))"
 	o_threads.rmempty     = true
 	o_threads.placeholder = translate("auto")
 	o_threads.description = translate("Leave empty to use all CPU cores")
@@ -496,9 +542,23 @@ function cl_section.create(self, section, origin)
 	return stat
 end
 
--- NOTE: Service reload on UCI commit is handled asynchronously by procd via
--- procd_add_reload_trigger "phantun" in /etc/init.d/phantun. Avoid calling
--- '/etc/init.d/phantun reload' synchronously in on_after_commit to prevent
--- duplicate concurrent reloads and HTTP UI timeouts.
+-- ============================================================================
+-- Post-commit hook:
+-- When phantun is already registered with procd, procd_add_reload_trigger and
+-- ucitrack (/usr/share/ucitrack/luci-app-phantun.json) handle reload cleanly.
+-- If the service has never been started yet (not present in ubus service list),
+-- kick off an asynchronous reload in the background so Save & Apply never
+-- silently does nothing and never blocks the HTTP response.
+-- ============================================================================
+function m.on_after_commit(self)
+	if luci and luci.sys and luci.sys.call then
+		local registered = luci.sys.call(
+			"ubus call service list '{\"name\":\"phantun\"}' 2>/dev/null | grep -q '\"phantun\"'"
+		)
+		if registered ~= 0 then
+			luci.sys.call("/etc/init.d/phantun reload >/dev/null 2>&1 &")
+		end
+	end
+end
 
 return m

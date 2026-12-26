@@ -4,6 +4,7 @@
 *.lua text eol=lf
 *.po text eol=lf
 *.json text eol=lf
+*.js text eol=lf
 *.md text eol=lf
 Makefile text eol=lf
 phantun/files/** text eol=lf

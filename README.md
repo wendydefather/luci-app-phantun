@@ -104,7 +104,7 @@ uci commit phantun
 插件在至少有一个启用实例时会自动调用 `/etc/phantun/firewall.sh insert`，为所有 `phan-*` 前缀的 TUN 网卡放行 INPUT / OUTPUT / FORWARD 流量：
 
 - **OpenWrt 22.03+ (fw4 / nftables)**：在 `/etc/config/firewall` 中维护命名 zone `firewall.phantun`（`input/output/forward = ACCEPT`），通过 `list device 'phan-*'` 直接匹配内核 TUN 网卡并重启防火墙（不写入 `/etc/nftables.d/`，避免破坏 fw4 表结构）。
-- **OpenWrt 21.02 及以前 (iptables)**：直接向 `FORWARD`/`INPUT` 链插入带 `--comment phantun` 标记的放行规则。
+- **OpenWrt 21.02 及以前 (iptables)**：直接向 `FORWARD`/`INPUT`/`OUTPUT` 链插入带 `--comment phantun` 标记的放行规则（使用 `iptables -w` 避免 xtables 锁冲突）。
 
 服务停止或禁用全部实例时，会自动调用 `/etc/phantun/firewall.sh flush` 清理以上规则。
 
