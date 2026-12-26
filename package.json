@@ -1,0 +1,12 @@
+{
+  "name": "luci-app-phantun",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Automated test suite for luci-app-phantun (OpenWrt LuCI CBI, procd init, firewall helper, and i18n/packaging checks)",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "devDependencies": {
+    "fengari": "^0.1.4"
+  }
+}
