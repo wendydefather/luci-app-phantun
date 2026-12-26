@@ -5,14 +5,19 @@
 # Each section name is the user-defined instance identifier.
 # All instances with enabled=1 will be started by /etc/init.d/phantun.
 # ---
-# tun_name MUST begin with the prefix  "phan-"
-# (required by the firewall helper script for automatic rule injection).
+# Notes:
+#   - tun_name MUST begin with "phan-" (<= 15 chars, [A-Za-z0-9_-] only).
+#   - For 'client', local_port accepts either a port (defaults to 127.0.0.1:Port)
+#     or an explicit IPv4:Port (e.g. '0.0.0.0:4568').
+#   - /etc/phantun/firewall.sh only permits INPUT/OUTPUT/FORWARD on phan-* TUN
+#     interfaces. You still need NAT rules in /etc/config/firewall (server DNAT
+#     to tun_peer / client MASQUERADE on WAN) for end-to-end packet forwarding.
 
 # ── Example Server ────────────────────────────────────────────────────────────
 config server 'srv0'
 	option enabled      '0'
 	option local_port   '4567'
-	option remote_addr  '0.0.0.0:4568'
+	option remote_addr  '127.0.0.1:4568'
 	option tun_name     'phan-srv0'
 	option tun_local    '192.168.201.1'
 	option tun_peer     '192.168.201.2'

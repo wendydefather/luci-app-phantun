@@ -1,8 +1,9 @@
 msgid ""
 msgstr ""
 "Project-Id-Version: luci-app-phantun 1.0.0\n"
-"PO-Revision-Date: 2024-01-01 00:00+0800\n"
+"PO-Revision-Date: 2026-12-26 19:15+0800\n"
 "Last-Translator: luci-app-phantun contributors\n"
+"Language-Team: Chinese (Simplified)\n"
 "Language: zh_Hans\n"
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=UTF-8\n"
@@ -32,23 +33,53 @@ msgstr "启用"
 msgid "Local Port"
 msgstr "本地端口"
 
+msgid "Port (binds 127.0.0.1) or IP:Port"
+msgstr "端口号（默认监听 127.0.0.1）或 IP:Port"
+
+msgid "Local port is required"
+msgstr "本地端口不能为空"
+
+msgid "Invalid port number (1-65535)"
+msgstr "端口号无效（范围 1-65535）"
+
+msgid "Invalid local port. Expected Port (1-65535) or IP:Port"
+msgstr "本地端口格式无效，请填写端口号（1-65535）或 IP:Port"
+
 msgid "Remote Address"
 msgstr "远端地址"
 
-msgid "Format: <code>IP:Port</code>"
-msgstr "格式：<code>IP:Port</code>"
+msgid "Remote address is required (IP:Port)"
+msgstr "远端地址不能为空（格式 IP:Port）"
+
+msgid "Invalid format. Expected IP:Port (e.g. 203.0.113.1:4567)"
+msgstr "格式错误，请填写 IP:Port（例如：203.0.113.1:4567）"
 
 msgid "TUN Interface Name"
 msgstr "TUN 网卡名"
 
-msgid "Must start with <code>phan-</code>"
-msgstr "必须以 <code>phan-</code> 开头"
+msgid "TUN interface name is required"
+msgstr "TUN 网卡名不能为空"
+
+msgid "TUN name must start with 'phan-'"
+msgstr "TUN 网卡名必须以 'phan-' 开头"
+
+msgid "TUN name must not exceed 15 characters (Linux kernel limit)"
+msgstr "TUN 网卡名不能超过 15 个字符（Linux 内核限制）"
+
+msgid "TUN name may only contain letters, digits, '-' and '_'"
+msgstr "TUN 网卡名仅允许包含字母、数字、'-' 和 '_'"
 
 msgid "TUN Local IP"
 msgstr "TUN 本端 IP"
 
 msgid "TUN Peer IP"
 msgstr "TUN 对端 IP"
+
+msgid "Invalid IPv4 address"
+msgstr "IPv4 地址格式无效"
+
+msgid "TUN Local IP and TUN Peer IP must be different"
+msgstr "TUN 本端 IP 与 TUN 对端 IP 不能相同"
 
 msgid "Worker Threads"
 msgstr "工作线程数"
@@ -59,14 +90,8 @@ msgstr "留空则自动使用全部 CPU 核心"
 msgid "auto"
 msgstr "自动"
 
-msgid "Invalid format. Expected IP:Port (e.g. 203.0.113.1:4567)"
-msgstr "格式错误，请填写 IP:Port（例如：203.0.113.1:4567）"
-
-msgid "TUN name must start with 'phan-'"
-msgstr "TUN 网卡名必须以 'phan-' 开头"
-
-msgid "TUN name must not exceed 15 characters (Linux kernel limit)"
-msgstr "TUN 网卡名不能超过 15 个字符（Linux 内核限制）"
+msgid "Worker threads must be a positive integer (>= 1)"
+msgstr "工作线程数必须为正整数（>= 1）"
 
 #, lua-format
 msgid "Conflict: [%s] is already used by server instance '%s'"

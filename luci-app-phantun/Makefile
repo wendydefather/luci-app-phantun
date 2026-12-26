@@ -11,7 +11,7 @@ PKG_MAINTAINER:=luci-app-phantun contributors
 PKG_LICENSE:=GPL-2.0-only
 
 LUCI_TITLE:=LuCI support for Phantun
-LUCI_DEPENDS:=+phantun +luci-base
+LUCI_DEPENDS:=+phantun +luci-base +luci-compat
 LUCI_PKGARCH:=all
 
 # luci.mk handles:

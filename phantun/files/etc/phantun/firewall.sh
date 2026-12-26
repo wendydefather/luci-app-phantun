@@ -11,58 +11,103 @@
 # IMPORTANT (fw4 path): on OpenWrt/ImmortalWrt 22.03+ (fw4/nftables) we do
 # NOT write into /etc/nftables.d/. Files there are included INSIDE fw4's
 # own rendered 'table inet fw4', so a file that opens its own
-# 'table inet fw4 { }' block (the old implementation) corrupts every
-# subsequent firewall reload and silently freezes the whole firewall
-# ruleset. Instead we manage a dedicated UCI firewall zone named
-# 'phantun' whose network list tracks the existing phan-* interfaces.
+# 'table inet fw4 { }' block corrupts every subsequent firewall reload.
+# Instead we manage a dedicated named UCI firewall zone ('firewall.phantun')
+# using 'list device phan-*' (matching kernel device names directly rather
+# than UCI network names).
+#
+# NOTE on NAT: this helper only permits INPUT/OUTPUT/FORWARD traffic on
+# phan-* TUN interfaces. Phantun deployments typically also require NAT
+# rules (DNAT on the server for incoming TCP -> tun_peer, or MASQUERADE on
+# the client for outgoing traffic from the TUN subnet); configure those in
+# /etc/config/firewall (redirects / masquerading) as needed.
 
 PREFIX="phan-"
 CHAIN_COMMENT="phantun"
 FW_ZONE="phantun"
 
+# Enumerate existing phan-* kernel network devices via sysfs (no ip -o needed).
 _get_phan_ifaces() {
-	ip -o link show | awk -F': ' '{print $2}' | grep "^${PREFIX}"
+	local p name
+	for p in /sys/class/net/"${PREFIX}"*; do
+		[ -e "$p" ] || continue
+		name="${p##*/}"
+		printf '%s\n' "$name"
+	done
 }
 
 # ── iptables path (legacy, non-fw4 systems) ─────────────────────────────────
 _ipt_insert() {
 	local iface
-	for iface in $(_get_phan_ifaces); do
-		iptables -C FORWARD -i "$iface" -j ACCEPT 2>/dev/null || \
-			iptables -I FORWARD -i "$iface" -j ACCEPT -m comment --comment "$CHAIN_COMMENT"
-		iptables -C FORWARD -o "$iface" -j ACCEPT 2>/dev/null || \
-			iptables -I FORWARD -o "$iface" -j ACCEPT -m comment --comment "$CHAIN_COMMENT"
-		iptables -C INPUT -i "$iface" -j ACCEPT 2>/dev/null || \
-			iptables -I INPUT   -i "$iface" -j ACCEPT -m comment --comment "$CHAIN_COMMENT"
+	_get_phan_ifaces | while IFS= read -r iface; do
+		[ -n "$iface" ] || continue
+		iptables -C FORWARD -i "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT 2>/dev/null || \
+			iptables -I FORWARD -i "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT
+		iptables -C FORWARD -o "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT 2>/dev/null || \
+			iptables -I FORWARD -o "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT
+		iptables -C INPUT -i "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT 2>/dev/null || \
+			iptables -I INPUT -i "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT
 	done
 }
 
 _ipt_flush() {
-	# Remove all rules tagged with our comment. Avoid eval (comment contains
-	# a space); rebuild the -D invocation from the -A line instead.
-	iptables-save | grep -- "--comment $CHAIN_COMMENT" | \
-	while IFS= read -r rule; do
-		rest=${rule#-A }
-		iptables -D $rest 2>/dev/null || true
+	# Safely remove only rules whose --comment value matches $CHAIN_COMMENT
+	# exactly, avoiding unquoted word-splitting on iptables-save output.
+	local chain dir iface
+	for chain in FORWARD INPUT; do
+		iptables -S "$chain" 2>/dev/null | awk -v target="$CHAIN_COMMENT" '
+			$1 == "-A" {
+				dir = ""; iface = ""; comment_ok = 0
+				for (i = 3; i <= NF; i++) {
+					if (($i == "-i" || $i == "-o") && i + 1 <= NF) {
+						dir = $i
+						iface = $(i + 1)
+					}
+					if ($i == "--comment" && i + 1 <= NF) {
+						val = $(i + 1)
+						gsub(/^"|"$/, "", val)
+						if (val == target) {
+							comment_ok = 1
+						}
+					}
+				}
+				if (comment_ok && dir != "" && iface != "") {
+					print dir, iface
+				}
+			}
+		' | while read -r dir iface; do
+			[ -n "$dir" ] && [ -n "$iface" ] || continue
+			iptables -D "$chain" "$dir" "$iface" -m comment --comment "$CHAIN_COMMENT" -j ACCEPT 2>/dev/null || true
+		done
 	done
 }
 
 # ── nftables/fw4 path ───────────────────────────────────────────────────────
-# Find the index of the UCI zone named $FW_ZONE; empty if none.
-_fw4_zone_index() {
-	local i
-	for i in 0 1 2 3 4 5 6 7; do
-		[ "$(uci -q get firewall.@zone[$i].name 2>/dev/null)" = "$FW_ZONE" ] && \
-		{ echo "$i"; return 0; }
+# Remove any legacy unnamed firewall zones whose name equals $FW_ZONE so
+# upgrades from older releases do not leave duplicate zones behind.
+_fw4_cleanup_legacy_zones() {
+	local changed=0
+	local sec
+	# Iterate in reverse order when deleting anonymous @zone[N] indices.
+	for sec in $(uci show firewall 2>/dev/null | awk -F'[.=]' -v z="$FW_ZONE" '
+		$1 == "firewall" && $2 ~ /^@zone\[[0-9]+\]$/ && $3 == "name" {
+			val = $4
+			gsub(/^'\''|'\''$/, "", val)
+			if (val == z) print $2
+		}
+	' | awk '{ lines[NR] = $0 } END { for (i = NR; i >= 1; i--) print lines[i] }'); do
+		uci -q delete "firewall.${sec}" && changed=1
 	done
-	return 1
+	return "$changed"
+}
+
+_fw4_live_has_zone() {
+	nft list table inet fw4 2>/dev/null | grep -Eq "chain input_${FW_ZONE}[[:space:]]*\{"
 }
 
 _fw4_reload() {
 	# $1 = "expect"  -> zone must exist in live ruleset (insert path)
 	# $1 = "absent"  -> zone must NOT exist (flush path)
-	# Never swallow errors: a failed reload means the running ruleset is
-	# stale and must be surfaced (last night's one-way-ping incident).
 	if ! /etc/init.d/firewall restart; then
 		logger -t phantun -p daemon.err \
 			"firewall restart FAILED after phantun zone change — running ruleset is stale, check /etc/config/firewall"
@@ -70,21 +115,14 @@ _fw4_reload() {
 	fi
 	case "$1" in
 		expect)
-			# If no phan-* interface exists yet, fw4 renders no per-zone
-			# chains — that is not an error.
-			if [ -z "$(_get_phan_ifaces)" ]; then
-				logger -t phantun -p daemon.warn \
-					"phantun zone has no phan-* interfaces yet; rerun firewall.sh insert after instances start"
-				return 0
-			fi
-			if ! nft list table inet fw4 2>/dev/null | grep -q "input_$FW_ZONE"; then
+			if ! _fw4_live_has_zone; then
 				logger -t phantun -p daemon.err \
 					"firewall restarted but $FW_ZONE zone not found in live nft ruleset"
 				return 1
 			fi
 			;;
 		absent)
-			if nft list table inet fw4 2>/dev/null | grep -q "input_$FW_ZONE"; then
+			if _fw4_live_has_zone; then
 				logger -t phantun -p daemon.err \
 					"$FW_ZONE zone still present in live nft ruleset after flush"
 				return 1
@@ -95,46 +133,59 @@ _fw4_reload() {
 }
 
 _fw4_insert() {
-	local zi iface
-	zi=$(_fw4_zone_index)
-	if [ -z "$zi" ]; then
-		uci add firewall zone >/dev/null
-		# The new section is appended WITHOUT a name, so _fw4_zone_index
-		# cannot find it yet. It is the section with the highest existing
-		# index; find it by section existence (uci get @zone[N] prints the
-		# section type, nothing for missing sections with -q).
-		zi=-1
-		for i in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-			[ -n "$(uci -q get "firewall.@zone[$i]" 2>/dev/null)" ] && zi=$i
-		done
-		if [ "$zi" -lt 0 ]; then
-			logger -t phantun -p daemon.err "could not locate newly added phantun zone"
-			return 1
-		fi
+	local legacy_cleaned=0
+	_fw4_cleanup_legacy_zones || legacy_cleaned=1
+
+	local cur_type cur_name cur_in cur_out cur_fwd cur_dev cur_net
+	cur_type=$(uci -q get "firewall.${FW_ZONE}" 2>/dev/null || true)
+	cur_name=$(uci -q get "firewall.${FW_ZONE}.name" 2>/dev/null || true)
+	cur_in=$(uci -q get "firewall.${FW_ZONE}.input" 2>/dev/null || true)
+	cur_out=$(uci -q get "firewall.${FW_ZONE}.output" 2>/dev/null || true)
+	cur_fwd=$(uci -q get "firewall.${FW_ZONE}.forward" 2>/dev/null || true)
+	cur_dev=$(uci -q get "firewall.${FW_ZONE}.device" 2>/dev/null || true)
+	cur_net=$(uci -q get "firewall.${FW_ZONE}.network" 2>/dev/null || true)
+
+	if [ "$legacy_cleaned" = "0" ] && \
+	   [ "$cur_type" = "zone" ] && \
+	   [ "$cur_name" = "$FW_ZONE" ] && \
+	   [ "$cur_in" = "ACCEPT" ] && \
+	   [ "$cur_out" = "ACCEPT" ] && \
+	   [ "$cur_fwd" = "ACCEPT" ] && \
+	   [ "$cur_dev" = "${PREFIX}*" ] && \
+	   [ -z "$cur_net" ] && \
+	   _fw4_live_has_zone; then
+		return 0
 	fi
 
-	uci set firewall.@zone[$zi].name="$FW_ZONE"
-	uci set firewall.@zone[$zi].input='ACCEPT'
-	uci set firewall.@zone[$zi].output='ACCEPT'
-	uci set firewall.@zone[$zi].forward='ACCEPT'
-
-	# Sync zone network list with currently existing phan-* interfaces.
-	# Drop stale entries, add current ones (idempotent).
-	uci -q delete firewall.@zone[$zi].network
-	for iface in $(_get_phan_ifaces); do
-		uci add_list firewall.@zone[$zi].network="$iface"
-	done
+	# Use a named UCI section (firewall.phantun=zone) and match kernel TUN
+	# devices via 'list device phan-*' so fw4 binds directly to phan-* devices
+	# without needing /etc/config/network entries or index guessing.
+	uci set "firewall.${FW_ZONE}=zone"
+	uci set "firewall.${FW_ZONE}.name=${FW_ZONE}"
+	uci set "firewall.${FW_ZONE}.input=ACCEPT"
+	uci set "firewall.${FW_ZONE}.output=ACCEPT"
+	uci set "firewall.${FW_ZONE}.forward=ACCEPT"
+	uci -q delete "firewall.${FW_ZONE}.network"
+	uci -q delete "firewall.${FW_ZONE}.device"
+	uci add_list "firewall.${FW_ZONE}.device=${PREFIX}*"
 	uci commit firewall
 
 	_fw4_reload expect
 }
 
 _fw4_flush() {
-	local zi
-	zi=$(_fw4_zone_index)
-	[ -z "$zi" ] && return 0
+	local changed=0
+	_fw4_cleanup_legacy_zones || changed=1
 
-	uci delete "firewall.@zone[$zi]"
+	if [ -n "$(uci -q get "firewall.${FW_ZONE}" 2>/dev/null)" ]; then
+		uci delete "firewall.${FW_ZONE}"
+		changed=1
+	fi
+
+	if [ "$changed" = "0" ] && ! _fw4_live_has_zone; then
+		return 0
+	fi
+
 	uci commit firewall
 	_fw4_reload absent
 }

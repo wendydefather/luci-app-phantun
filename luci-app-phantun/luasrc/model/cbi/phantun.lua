@@ -14,80 +14,186 @@ m = Map("phantun",
 	          "Add server and/or client instances below. " ..
 	          "TUN interface names MUST begin with <code>phan-</code>."))
 
+-- Per-Map allocation cache (scoped to this Map/request, never module-global)
+-- so multiple new rows in the same request receive distinct, conflict-free
+-- defaults while keeping tun_local / tun_peer paired per section.
+m._alloc = {
+	port   = {},
+	tun    = {},
+	subnet = {},
+}
+
 -- ============================================================================
--- Auto-fill helpers
--- Defined before add_common_fields so they can be closed-over inside cfgvalue
--- and formvalue overrides.
+-- Validation primitives
 -- ============================================================================
 
--- Scan a UCI cursor into the `used` table (set-table: value → true).
-local function scan_cursor(c, used, field)
-	c:foreach("phantun", "server", function(s)
-		if s[field] then used[s[field]] = true end
-	end)
-	c:foreach("phantun", "client", function(s)
-		if s[field] then used[s[field]] = true end
-	end)
+local function is_valid_ipv4(ip)
+	if type(ip) ~= "string" then return false end
+	local a, b, c, d = ip:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+	if not a then return false end
+	for _, oct in ipairs({ a, b, c, d }) do
+		if #oct > 1 and oct:sub(1, 1) == "0" then return false end
+		local n = tonumber(oct)
+		if not n or n < 0 or n > 255 then return false end
+	end
+	return true
 end
 
--- Collect all values currently used for `field` across every server + client.
---
--- Strategy (union of two sources):
---   1. m.uci  – the map's own cursor; during the PARSE phase this cursor also
---               holds pending in-memory writes from already-processed rows, so
---               it is the authoritative source during form submission.
---   2. raw UCI cursor with delta=/tmp/.uci – reads both committed (/etc/config)
---               and staged (/tmp/.uci) changes from disk, covering the RENDER
---               phase when m.uci only sees committed values.
--- Together they cover every scenario without depending on luci.model.uci API
--- availability across different LuCI versions.
-local function collect_used(field)
-	local used = {}
+local function is_valid_port(p)
+	if type(p) ~= "string" then return false end
+	if not p:match("^%d+$") then return false end
+	if #p > 1 and p:sub(1, 1) == "0" then return false end
+	local n = tonumber(p)
+	return n ~= nil and n >= 1 and n <= 65535
+end
 
-	-- Source 1: map's cursor (committed + pending in-memory during parse)
-	scan_cursor(m.uci, used, field)
+local function is_valid_ipv4_port(addr)
+	if type(addr) ~= "string" then return false end
+	local ip, port = addr:match("^([^:]+):(%d+)$")
+	if not ip or not port then return false end
+	return is_valid_ipv4(ip) and is_valid_port(port)
+end
 
-	-- Source 2: raw uci cursor with staged delta (committed + staged on disk)
+-- Extract the numeric port from either "4567" or "IP:4567".
+local function extract_port(val)
+	if type(val) ~= "string" or val == "" then return nil end
+	local port = val:match(":(%d+)$") or val:match("^(%d+)$")
+	return port
+end
+
+-- ============================================================================
+-- Effective UCI + HTTP form view helpers
+-- ============================================================================
+
+-- Return true if the section is being deleted in the current form submission.
+local function is_section_removed(section)
+	if not luci or not luci.http then return false end
+	local rv = luci.http.formvalue("cbi.rts.phantun." .. section)
+	return rv ~= nil and rv ~= ""
+end
+
+-- Read the effective value of (section, field):
+--   1. If the section is marked for removal in this POST, treat as nil.
+--   2. Prefer the submitted HTTP form value when present (prevents ghost
+--      conflicts when swapping/editing multiple rows in a single submit).
+--   3. Fall back to the map's UCI cursor.
+local function get_effective_value(section, field, fallback_section_tbl)
+	if is_section_removed(section) then
+		return nil
+	end
+	if luci and luci.http then
+		local fv = luci.http.formvalue("cbid.phantun." .. section .. "." .. field)
+		if fv ~= nil then
+			return fv
+		end
+	end
+	local mv = m.uci:get("phantun", section, field)
+	if mv ~= nil then
+		return mv
+	end
+	if fallback_section_tbl then
+		return fallback_section_tbl[field]
+	end
+	return nil
+end
+
+-- Collect all known (section_name, section_type, raw_section_tbl) entries
+-- across m.uci and staged delta (/tmp/.uci), deduplicated by section name.
+local function list_all_instances()
+	local seen = {}
+	local list = {}
+
+	local function scan(c)
+		for _, stype in ipairs({ "server", "client" }) do
+			c:foreach("phantun", stype, function(s)
+				local name = s[".name"]
+				if name and not seen[name] and not is_section_removed(name) then
+					seen[name] = true
+					list[#list + 1] = { name = name, stype = stype, raw = s }
+				end
+			end)
+		end
+	end
+
+	scan(m.uci)
+
 	pcall(function()
 		local raw = require("uci")
 		local cs  = raw.cursor("/etc/config", "/tmp/.uci")
-		if cs then scan_cursor(cs, used, field) end
+		if cs then scan(cs) end
 	end)
 
+	return list
+end
+
+-- Collect all values currently used for `field` across existing instances
+-- (using effective values) plus any per-Map pending allocations.
+local function collect_used(field, extra_alloc_map, exclude_section, transform)
+	local used = {}
+	for _, inst in ipairs(list_all_instances()) do
+		if inst.name ~= exclude_section then
+			local v = get_effective_value(inst.name, field, inst.raw)
+			if v and v ~= "" then
+				if transform then v = transform(v) end
+				if v and v ~= "" then used[v] = true end
+			end
+		end
+	end
+	if extra_alloc_map then
+		for sec, val in pairs(extra_alloc_map) do
+			if sec ~= exclude_section and val then
+				if type(val) == "table" then
+					for _, item in ipairs(val) do
+						if item and item ~= "" then used[item] = true end
+					end
+				elseif val ~= "" then
+					local v = transform and transform(val) or val
+					if v and v ~= "" then used[v] = true end
+				end
+			end
+		end
+	end
 	return used
 end
 
--- Find the smallest port >= base that is not in the used set.
-local function next_free_port(base)
-	local used = collect_used("local_port")
-	local p = base
-	while used[tostring(p)] do p = p + 1 end
-	return tostring(p)
-end
+-- ============================================================================
+-- Per-section auto-fill allocators
+-- ============================================================================
 
--- Find the first name phan-<prefix><N> (N = 0, 1, 2, ...) not in the used set.
-local function next_free_tun(prefix)
-	local used = collect_used("tun_name")
-	local n = 0
-	while used["phan-" .. prefix .. n] do n = n + 1 end
-	return "phan-" .. prefix .. n
-end
-
--- Per-render cache for next_free_subnet so that tun_local and tun_peer
--- cfgvalue/formvalue calls always receive a consistent, paired result and we
--- avoid redundant UCI traversals within the same HTTP request.
-local _subnet_cache = {}
-
--- Find the first subnet 192.168.<third>.0/24 whose .1 and .2 addresses are
--- both unused (checked across tun_local and tun_peer).
--- Searches sequentially from `base`, wraps around to 1 when exceeding 254.
--- Results are cached per base value for the lifetime of this page render.
-local function next_free_subnet(base)
-	if _subnet_cache[base] then
-		return _subnet_cache[base][1], _subnet_cache[base][2]
+local function next_free_port(section, base)
+	if section and m._alloc.port[section] then
+		return m._alloc.port[section]
 	end
-	local used_local = collect_used("tun_local")
-	local used_peer  = collect_used("tun_peer")
+	local used = collect_used("local_port", m._alloc.port, section, extract_port)
+	local p = base
+	while used[tostring(p)] and p < 65535 do
+		p = p + 1
+	end
+	local res = tostring(p)
+	if section then m._alloc.port[section] = res end
+	return res
+end
+
+local function next_free_tun(section, prefix)
+	if section and m._alloc.tun[section] then
+		return m._alloc.tun[section]
+	end
+	local used = collect_used("tun_name", m._alloc.tun, section)
+	local n = 0
+	while used["phan-" .. prefix .. n] do
+		n = n + 1
+	end
+	local res = "phan-" .. prefix .. n
+	if section then m._alloc.tun[section] = res end
+	return res
+end
+
+local function next_free_subnet(section, base)
+	if section and m._alloc.subnet[section] then
+		return m._alloc.subnet[section][1], m._alloc.subnet[section][2]
+	end
+	local used_local = collect_used("tun_local", m._alloc.subnet, section)
+	local used_peer  = collect_used("tun_peer",  m._alloc.subnet, section)
 	local third = base
 	local checked = 0
 	while checked < 254 do
@@ -96,7 +202,7 @@ local function next_free_subnet(base)
 		local peer_ip  = "192.168." .. third .. ".2"
 		if not used_local[local_ip] and not used_peer[local_ip]
 		   and not used_local[peer_ip] and not used_peer[peer_ip] then
-			_subnet_cache[base] = { local_ip, peer_ip }
+			if section then m._alloc.subnet[section] = { local_ip, peer_ip } end
 			return local_ip, peer_ip
 		end
 		third   = third + 1
@@ -105,74 +211,57 @@ local function next_free_subnet(base)
 	-- Exhausted (254 subnets all occupied) — fall back to base values
 	local fb_local = "192.168." .. base .. ".1"
 	local fb_peer  = "192.168." .. base .. ".2"
-	_subnet_cache[base] = { fb_local, fb_peer }
+	if section then m._alloc.subnet[section] = { fb_local, fb_peer } end
 	return fb_local, fb_peer
 end
 
 -- ============================================================================
--- Conflict detection helper
--- Checks that the given field value is unique across ALL server and client
--- instances, excluding the current section being edited.
---
--- Scans both m.uci and the staged cursor so staged-but-not-applied changes
--- are also considered (same dual-source strategy as collect_used).
---
--- Returns: nil (no conflict) | "conflict message" (conflict found)
+-- Conflict detection helpers
+-- Checks uniqueness across ALL server and client instances using effective
+-- (submitted form -> m.uci -> staged) values so edits/swaps within one submit
+-- never cause false ghost conflicts.
 -- ============================================================================
-local function find_conflict(field, value, current_section)
+
+local function format_conflict(field_label, inst)
+	if inst.stype == "server" then
+		return translatef("Conflict: [%s] is already used by server instance '%s'",
+			field_label, inst.name)
+	end
+	return translatef("Conflict: [%s] is already used by client instance '%s'",
+		field_label, inst.name)
+end
+
+local function find_conflict(fields, value, current_section, field_label, transform)
 	if value == nil or value == "" then return nil end
+	local target = transform and transform(value) or value
+	if not target or target == "" then return nil end
 
-	local conflict = nil
+	local field_list = (type(fields) == "table") and fields or { fields }
+	local label = field_label or field_list[1]
 
-	local function check_cursor(c)
-		if conflict then return end
-		c:foreach("phantun", "server", function(s)
-			if conflict then return end
-			if s[".name"] == current_section then return end
-			if s[field] == value then
-				conflict = translatef("Conflict: [%s] is already used by server instance '%s'",
-					field, s[".name"])
+	for _, inst in ipairs(list_all_instances()) do
+		if inst.name ~= current_section then
+			for _, f in ipairs(field_list) do
+				local other = get_effective_value(inst.name, f, inst.raw)
+				if other and other ~= "" then
+					local norm_other = transform and transform(other) or other
+					if norm_other == target then
+						return format_conflict(label, inst)
+					end
+				end
 			end
-		end)
-		c:foreach("phantun", "client", function(s)
-			if conflict then return end
-			if s[".name"] == current_section then return end
-			if s[field] == value then
-				conflict = translatef("Conflict: [%s] is already used by client instance '%s'",
-					field, s[".name"])
-			end
-		end)
+		end
 	end
-
-	-- Source 1: map's cursor
-	check_cursor(m.uci)
-
-	-- Source 2: staged cursor (if not already conflicting)
-	if not conflict then
-		pcall(function()
-			local raw = require("uci")
-			local cs  = raw.cursor("/etc/config", "/tmp/.uci")
-			if cs then check_cursor(cs) end
-		end)
-	end
-
-	return conflict
+	return nil
 end
 
 -- ============================================================================
 -- Reusable helper: attach common fields to a TypedSection.
 -- kind: "srv" for server instances, "cli" for client instances.
---       Controls the TUN name prefix (phan-srv0 / phan-cli0).
---
--- Each auto-fill field has TWO overrides:
---   formvalue – fires during form PARSE; writes computed default to the UCI
---               pending cursor so Map:save() commits it to staged storage.
---               This is the primary mechanism that actually persists the value.
---   cfgvalue  – fires during page RENDER; safety net that shows the correct
---               default even if the pending value wasn't visible yet.
 -- ============================================================================
 local function add_common_fields(s, kind)
-	local tun_prefix = (kind == "cli") and "cli" or "srv"
+	local is_client  = (kind == "cli")
+	local tun_prefix = is_client and "cli" or "srv"
 
 	-- enabled (toggle)
 	local o_enabled = s:option(Flag, "enabled", translate("Enabled"))
@@ -181,24 +270,26 @@ local function add_common_fields(s, kind)
 
 	-- ── local_port ────────────────────────────────────────────────────────
 	local o_port = s:option(Value, "local_port", translate("Local Port"))
-	o_port.datatype  = "port"
-	o_port.rmempty   = false
-	o_port.placeholder = "4567"
+	o_port.rmempty = false
+	if is_client then
+		o_port.placeholder = "4568"
+		o_port.description = translate("Port (binds 127.0.0.1) or IP:Port")
+	else
+		o_port.datatype    = "port"
+		o_port.placeholder = "4567"
+	end
 
-	-- formvalue: called during parse; compute + return a free port so it gets
-	-- validated and written to UCI before Map:save().
 	function o_port.formvalue(self, section)
 		local fv = luci.http.formvalue(self:cbid(section))
 		if (not fv or fv == "") and not self.map:get(section, self.option) then
-			fv = next_free_port(4567)
+			fv = next_free_port(section, 4567)
 		end
 		return fv
 	end
-	-- cfgvalue: safety net for render phase.
 	function o_port.cfgvalue(self, section)
 		local v = self.map:get(section, self.option)
 		if not v or v == "" then
-			return next_free_port(4567)
+			return next_free_port(section, 4567)
 		end
 		return v
 	end
@@ -206,21 +297,29 @@ local function add_common_fields(s, kind)
 		if not value or value == "" then
 			return nil, translate("Local port is required")
 		end
-		local err = find_conflict("local_port", value, section)
+		if is_client then
+			if not is_valid_port(value) and not is_valid_ipv4_port(value) then
+				return nil, translate("Invalid local port. Expected Port (1-65535) or IP:Port")
+			end
+		else
+			if not is_valid_port(value) then
+				return nil, translate("Invalid port number (1-65535)")
+			end
+		end
+		local err = find_conflict("local_port", value, section, "local_port", extract_port)
 		if err then return nil, err end
 		return value
 	end
 
 	-- ── remote_addr ───────────────────────────────────────────────────────
-	-- No auto-fill: the remote server address must be supplied by the user.
 	local o_remote = s:option(Value, "remote_addr", translate("Remote Address"))
-	o_remote.rmempty = false
-	o_remote.placeholder = "203.0.113.1:4567"
+	o_remote.rmempty     = false
+	o_remote.placeholder = is_client and "203.0.113.1:4567" or "127.0.0.1:4568"
 	function o_remote.validate(self, value, section)
 		if not value or value == "" then
 			return nil, translate("Remote address is required (IP:Port)")
 		end
-		if not value:match("^%d+%.%d+%.%d+%.%d+:%d+$") then
+		if not is_valid_ipv4_port(value) then
 			return nil, translate("Invalid format. Expected IP:Port (e.g. 203.0.113.1:4567)")
 		end
 		return value
@@ -228,20 +327,20 @@ local function add_common_fields(s, kind)
 
 	-- ── tun_name ──────────────────────────────────────────────────────────
 	local o_tun = s:option(Value, "tun_name", translate("TUN Interface Name"))
-	o_tun.rmempty   = false
+	o_tun.rmempty     = false
 	o_tun.placeholder = "phan-" .. tun_prefix .. "0"
 
 	function o_tun.formvalue(self, section)
 		local fv = luci.http.formvalue(self:cbid(section))
 		if (not fv or fv == "") and not self.map:get(section, self.option) then
-			fv = next_free_tun(tun_prefix)
+			fv = next_free_tun(section, tun_prefix)
 		end
 		return fv
 	end
 	function o_tun.cfgvalue(self, section)
 		local v = self.map:get(section, self.option)
 		if not v or v == "" then
-			return next_free_tun(tun_prefix)
+			return next_free_tun(section, tun_prefix)
 		end
 		return v
 	end
@@ -255,48 +354,58 @@ local function add_common_fields(s, kind)
 		if #value > 15 then
 			return nil, translate("TUN name must not exceed 15 characters (Linux kernel limit)")
 		end
-		local err = find_conflict("tun_name", value, section)
+		if not value:match("^phan%-[A-Za-z0-9_%-]+$") then
+			return nil, translate("TUN name may only contain letters, digits, '-' and '_'")
+		end
+		local err = find_conflict("tun_name", value, section, "tun_name")
 		if err then return nil, err end
 		return value
 	end
 
 	-- ── tun_local ─────────────────────────────────────────────────────────
 	local o_tun_local = s:option(Value, "tun_local", translate("TUN Local IP"))
-	o_tun_local.datatype  = "ip4addr"
-	o_tun_local.rmempty   = false
+	o_tun_local.datatype    = "ip4addr"
+	o_tun_local.rmempty     = false
 	o_tun_local.placeholder = "192.168.201.1"
 
 	function o_tun_local.formvalue(self, section)
 		local fv = luci.http.formvalue(self:cbid(section))
 		if (not fv or fv == "") and not self.map:get(section, self.option) then
-			fv = (next_free_subnet(201))  -- first return value
+			fv = (next_free_subnet(section, 201))
 		end
 		return fv
 	end
 	function o_tun_local.cfgvalue(self, section)
 		local v = self.map:get(section, self.option)
 		if not v or v == "" then
-			local local_ip, _ = next_free_subnet(201)
+			local local_ip, _ = next_free_subnet(section, 201)
 			return local_ip
 		end
 		return v
 	end
 	function o_tun_local.validate(self, value, section)
-		local err = find_conflict("tun_local", value, section)
+		if not value or value == "" or not is_valid_ipv4(value) then
+			return nil, translate("Invalid IPv4 address")
+		end
+		local same_peer = get_effective_value(section, "tun_peer")
+		if same_peer and same_peer == value then
+			return nil, translate("TUN Local IP and TUN Peer IP must be different")
+		end
+		local err = find_conflict({ "tun_local", "tun_peer" }, value, section, "tun_local")
 		if err then return nil, err end
 		return value
 	end
 
 	-- ── tun_peer ──────────────────────────────────────────────────────────
 	local o_tun_peer = s:option(Value, "tun_peer", translate("TUN Peer IP"))
-	o_tun_peer.datatype  = "ip4addr"
-	o_tun_peer.rmempty   = false
+	o_tun_peer.datatype    = "ip4addr"
+	o_tun_peer.rmempty     = false
 	o_tun_peer.placeholder = "192.168.201.2"
 
 	function o_tun_peer.formvalue(self, section)
 		local fv = luci.http.formvalue(self:cbid(section))
 		if (not fv or fv == "") and not self.map:get(section, self.option) then
-			local _, peer_ip = next_free_subnet(201)
+			local _, peer_ip = next_free_subnet(section, 201)
 			fv = peer_ip
 		end
 		return fv
@@ -304,23 +413,37 @@ local function add_common_fields(s, kind)
 	function o_tun_peer.cfgvalue(self, section)
 		local v = self.map:get(section, self.option)
 		if not v or v == "" then
-			local _, peer_ip = next_free_subnet(201)
+			local _, peer_ip = next_free_subnet(section, 201)
 			return peer_ip
 		end
 		return v
 	end
 	function o_tun_peer.validate(self, value, section)
-		local err = find_conflict("tun_peer", value, section)
+		if not value or value == "" or not is_valid_ipv4(value) then
+			return nil, translate("Invalid IPv4 address")
+		end
+		local same_local = get_effective_value(section, "tun_local")
+		if same_local and same_local == value then
+			return nil, translate("TUN Local IP and TUN Peer IP must be different")
+		end
+		local err = find_conflict({ "tun_local", "tun_peer" }, value, section, "tun_peer")
 		if err then return nil, err end
 		return value
 	end
 
 	-- ── threads (optional) ────────────────────────────────────────────────
-	local o_threads = s:option(Value, "threads", translate("Worker Threads(Leave empty to use all CPU cores)"))
-	o_threads.datatype = "uinteger"
-	o_threads.rmempty  = true
+	local o_threads = s:option(Value, "threads", translate("Worker Threads"))
+	o_threads.datatype    = "min(1)"
+	o_threads.rmempty     = true
 	o_threads.placeholder = translate("auto")
-
+	o_threads.description = translate("Leave empty to use all CPU cores")
+	function o_threads.validate(self, value, section)
+		if not value or value == "" then return "" end
+		if not value:match("^%d+$") or tonumber(value) < 1 then
+			return nil, translate("Worker threads must be a positive integer (>= 1)")
+		end
+		return value
+	end
 end
 
 -- ============================================================================
@@ -336,17 +459,14 @@ sv_section.extedit   = false
 
 add_common_fields(sv_section, "srv")
 
--- create override: immediately write auto-fill values into the UCI pending
--- cursor when a new server section is created.  AbstractSection.create returns
--- true/false (not the section name), so we use the `section` argument directly.
 function sv_section.create(self, section, origin)
-	local stat = AbstractSection.create(self, section)  -- creates the section
+	local stat = AbstractSection.create(self, section)
 	if stat and section then
-		local tun_local, tun_peer = next_free_subnet(201)
-		self.map.uci:set("phantun", section, "local_port",  next_free_port(4567))
-		self.map.uci:set("phantun", section, "tun_name",    next_free_tun("srv"))
-		self.map.uci:set("phantun", section, "tun_local",   tun_local)
-		self.map.uci:set("phantun", section, "tun_peer",    tun_peer)
+		local tun_local, tun_peer = next_free_subnet(section, 201)
+		self.map.uci:set("phantun", section, "local_port", next_free_port(section, 4567))
+		self.map.uci:set("phantun", section, "tun_name",   next_free_tun(section, "srv"))
+		self.map.uci:set("phantun", section, "tun_local",  tun_local)
+		self.map.uci:set("phantun", section, "tun_peer",   tun_peer)
 	end
 	return stat
 end
@@ -364,26 +484,21 @@ cl_section.extedit   = false
 
 add_common_fields(cl_section, "cli")
 
--- create override: immediately write auto-fill values into the UCI pending
--- cursor when a new client section is created.  AbstractSection.create returns
--- true/false (not the section name), so we use the `section` argument directly.
 function cl_section.create(self, section, origin)
-	local stat = AbstractSection.create(self, section)  -- creates the section
+	local stat = AbstractSection.create(self, section)
 	if stat and section then
-		local tun_local, tun_peer = next_free_subnet(201)
-		self.map.uci:set("phantun", section, "local_port", next_free_port(4567))
-		self.map.uci:set("phantun", section, "tun_name",   next_free_tun("cli"))
+		local tun_local, tun_peer = next_free_subnet(section, 201)
+		self.map.uci:set("phantun", section, "local_port", next_free_port(section, 4567))
+		self.map.uci:set("phantun", section, "tun_name",   next_free_tun(section, "cli"))
 		self.map.uci:set("phantun", section, "tun_local",  tun_local)
 		self.map.uci:set("phantun", section, "tun_peer",   tun_peer)
 	end
 	return stat
 end
 
--- ============================================================================
--- Post-save: reload the init service
--- ============================================================================
-function m.on_after_commit(self)
-	luci.sys.call("/etc/init.d/phantun reload >/dev/null 2>&1")
-end
+-- NOTE: Service reload on UCI commit is handled asynchronously by procd via
+-- procd_add_reload_trigger "phantun" in /etc/init.d/phantun. Avoid calling
+-- '/etc/init.d/phantun reload' synchronously in on_after_commit to prevent
+-- duplicate concurrent reloads and HTTP UI timeouts.
 
 return m
