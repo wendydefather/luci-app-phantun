@@ -55,7 +55,7 @@ _with_fw_lock() {
 # ── iptables path (legacy, non-fw4 systems) ─────────────────────────────────
 _ipt_insert() {
 	local p iface rc=0
-	for p in "${SYS_NET_DIR}/${PREFIX}"*; do
+	for p in "${SYS_NET_DIR}/${PREFIX}"?*; do
 		[ -e "$p" ] || continue
 		iface="${p##*/}"
 		[ -n "$iface" ] || continue
@@ -148,7 +148,7 @@ _fw4_live_has_zone() {
 _fw4_reload() {
 	# $1 = "expect"  -> zone must exist in live ruleset (insert path)
 	# $1 = "absent"  -> zone must NOT exist (flush path)
-	if ! "$FW_INIT_SCRIPT" restart; then
+	if ! "$FW_INIT_SCRIPT" restart 9>&-; then
 		logger -t phantun -p daemon.err \
 			"firewall restart FAILED after phantun zone change — running ruleset is stale, check /etc/config/firewall"
 		return 1

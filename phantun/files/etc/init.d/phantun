@@ -282,6 +282,53 @@ _start_instance() {
 		"Starting phantun-${type} instance '${cfg}': port=${local_port} remote=${remote_addr} tun=${tun_name}"
 }
 
+_spawn_legacy_fw_waiter() {
+	mkdir -p "$RUN_DIR" 2>/dev/null || true
+	local token="$$.$(date +%s 2>/dev/null || echo 0).${STARTED_COUNT}"
+	printf '%s\n' "$token" > "$FW_WAIT_TOKEN_FILE"
+	(
+		exec </dev/null >/dev/null 2>&1 9>&- 1000>&-
+		unset PHANTUN_FW_LOCKED
+		expected="$EXPECTED_TUNS"
+		tries=0
+		ready=0
+		while [ "$tries" -lt "$IPT_WAIT_TRIES" ]; do
+			if [ ! -f "$FW_WAIT_TOKEN_FILE" ] || [ "$(cat "$FW_WAIT_TOKEN_FILE" 2>/dev/null)" != "$token" ]; then
+				exit 0
+			fi
+			if _all_expected_tuns_ready "$expected"; then
+				ready=1
+				break
+			fi
+			sleep 1
+			tries=$((tries + 1))
+		done
+
+		_apply_legacy_fw() {
+			# Re-check token under fw lock immediately before writing firewall rules
+			if [ ! -f "$FW_WAIT_TOKEN_FILE" ] || [ "$(cat "$FW_WAIT_TOKEN_FILE" 2>/dev/null)" != "$token" ]; then
+				return 0
+			fi
+
+			if [ "$ready" -eq 0 ]; then
+				logger -t phantun -p daemon.warn \
+					"Timed out waiting for all TUN interfaces (${expected}); applying iptables rules for ready interfaces."
+			fi
+
+			if ! "$FIREWALL_HELPER" insert; then
+				logger -t phantun -p daemon.err \
+					"Failed to apply iptables firewall rules for phantun."
+			fi
+
+			if [ -f "$FW_WAIT_TOKEN_FILE" ] && [ "$(cat "$FW_WAIT_TOKEN_FILE" 2>/dev/null)" = "$token" ]; then
+				rm -f "$FW_WAIT_PID_FILE" "$FW_WAIT_TOKEN_FILE"
+			fi
+		}
+		_with_fw_lock _apply_legacy_fw
+	) </dev/null >/dev/null 2>&1 9>&- 1000>&- &
+	printf '%s\n' "$!" > "$FW_WAIT_PID_FILE"
+}
+
 start_service() {
 	_with_fw_lock _cancel_fw_wait
 
@@ -309,53 +356,10 @@ start_service() {
 		# Legacy iptables requires concrete interface names. Because procd only
 		# spawns instances AFTER start_service returns, wait asynchronously in
 		# the background until all expected TUN interfaces appear in sysfs.
-		# Track PID & token so stop_service / subsequent start_service cleanly
-		# cancels stale waiters and prevents race write-backs.
-		# Close stdin, FD 9 (fw lock), and FD 1000 (procd_lock) so subsequent
-		# stop/reload calls are never blocked waiting for this background waiter.
-		mkdir -p "$RUN_DIR" 2>/dev/null || true
-		local token="$$.$(date +%s 2>/dev/null || echo 0).${STARTED_COUNT}"
-		printf '%s\n' "$token" > "$FW_WAIT_TOKEN_FILE"
-		(
-			exec </dev/null >/dev/null 2>&1 9>&- 1000>&-
-			expected="$EXPECTED_TUNS"
-			tries=0
-			ready=0
-			while [ "$tries" -lt "$IPT_WAIT_TRIES" ]; do
-				if [ ! -f "$FW_WAIT_TOKEN_FILE" ] || [ "$(cat "$FW_WAIT_TOKEN_FILE" 2>/dev/null)" != "$token" ]; then
-					exit 0
-				fi
-				if _all_expected_tuns_ready "$expected"; then
-					ready=1
-					break
-				fi
-				sleep 1
-				tries=$((tries + 1))
-			done
-
-			_apply_legacy_fw() {
-				# Re-check token under fw lock immediately before writing firewall rules
-				if [ ! -f "$FW_WAIT_TOKEN_FILE" ] || [ "$(cat "$FW_WAIT_TOKEN_FILE" 2>/dev/null)" != "$token" ]; then
-					return 0
-				fi
-
-				if [ "$ready" -eq 0 ]; then
-					logger -t phantun -p daemon.warn \
-						"Timed out waiting for all TUN interfaces (${expected}); applying iptables rules for ready interfaces."
-				fi
-
-				if ! "$FIREWALL_HELPER" insert; then
-					logger -t phantun -p daemon.err \
-						"Failed to apply iptables firewall rules for phantun."
-				fi
-
-				if [ -f "$FW_WAIT_TOKEN_FILE" ] && [ "$(cat "$FW_WAIT_TOKEN_FILE" 2>/dev/null)" = "$token" ]; then
-					rm -f "$FW_WAIT_PID_FILE" "$FW_WAIT_TOKEN_FILE"
-				fi
-			}
-			_with_fw_lock _apply_legacy_fw
-		) </dev/null >/dev/null 2>&1 9>&- 1000>&- &
-		printf '%s\n' "$!" > "$FW_WAIT_PID_FILE"
+		# Write token, spawn waiter (with stdin/FD 9/FD 1000 closed and
+		# PHANTUN_FW_LOCKED unset), and record PID atomically under _with_fw_lock
+		# so the waiter cannot finish and delete the PID file before it is written.
+		_with_fw_lock _spawn_legacy_fw_waiter
 	fi
 }
 
@@ -380,6 +384,7 @@ service_triggers() {
 }
 
 reload_service() {
+	trap '' TERM
 	if _use_fw4; then
 		PHANTUN_KEEP_FW=1
 	else
@@ -396,7 +401,10 @@ reload_service() {
 		sleep 1
 		tries=$((tries + 1))
 	done
-	start
+	local rc=0
+	start || rc=$?
+	trap - TERM
+	return "$rc"
 }
 
 restart() {
@@ -405,10 +413,12 @@ restart() {
 
 register_trigger() {
 	type procd_lock >/dev/null 2>&1 && procd_lock
-	if ubus call service list '{"name":"phantun"}' 2>/dev/null | grep -q '"phantun"'; then
-		return 0
-	fi
+	local svc_list
+	svc_list=$(ubus call service list '{"name":"phantun"}' 2>/dev/null) || return 1
+	case "$svc_list" in
+		*'"phantun"'*) return 0 ;;
+	esac
 	type procd_open_service >/dev/null 2>&1 || return 1
 	procd_open_service "phantun" "/etc/init.d/phantun"
-	procd_close_service
+	procd_close_service "add"
 }

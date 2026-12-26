@@ -43,6 +43,7 @@ function loadCbiModel(opts = {}) {
     formValues = {},
     ubusRegistered = true,
     registerTriggerSucceeds = true,
+    applyOnParse = undefined,
   } = opts;
 
   const cbiSource = fs.readFileSync(CBI_PATH, "utf8");
@@ -169,6 +170,7 @@ function Map(config, title, desc)
     description = desc,
     uci = map_cursor,
     sections = {},
+    apply_on_parse = ${applyOnParse === undefined ? "nil" : applyOnParse ? "true" : "false"},
   }
   function m:get(section, option)
     return self.uci:get(self.config, section, option)
@@ -325,6 +327,15 @@ return __to_json((function() ${luaExpr} end)())
         _G.__sys_calls = {}
         if _G.__model.on_after_commit then
           _G.__model:on_after_commit()
+        end
+        return _G.__sys_calls
+      `);
+    },
+    onAfterApply() {
+      return evalJson(`
+        _G.__sys_calls = {}
+        if _G.__model.on_after_apply then
+          _G.__model:on_after_apply()
         end
         return _G.__sys_calls
       `);

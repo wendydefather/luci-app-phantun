@@ -126,6 +126,10 @@ esac
   writeExec(
     fwInit,
     `#!/bin/sh
+if (echo leak >&9) 2>/dev/null; then
+  echo "FD 9 LEAKED TO FIREWALL INIT" >&2
+  exit 98
+fi
 c=$(cat "$MOCK_RESTART_COUNT")
 echo $((c + 1)) > "$MOCK_RESTART_COUNT"
 if [ "$MOCK_FW_RESTART_EXIT" != "0" ]; then
@@ -310,6 +314,7 @@ describe("firewall.sh legacy iptables path", () => {
       const runDir = path.join(dir, "run");
       fs.mkdirSync(binDir, { recursive: true });
       fs.mkdirSync(path.join(sysNetDir, "phan-srv0"), { recursive: true });
+      fs.mkdirSync(path.join(sysNetDir, "phan-"), { recursive: true });
       fs.mkdirSync(path.join(sysNetDir, "eth0"), { recursive: true });
       fs.mkdirSync(runDir, { recursive: true });
 
@@ -387,6 +392,10 @@ esac
       assert.match(rulesAfterInsert, /^-A INPUT -i phan-srv0 -m comment --comment phantun -j ACCEPT$/m);
       assert.match(rulesAfterInsert, /^-A OUTPUT -o phan-srv0 -m comment --comment phantun -j ACCEPT$/m);
       assert.doesNotMatch(rulesAfterInsert, /eth0 -m comment --comment phantun -j ACCEPT/);
+      // Bare 'phan-' directory in sysfs MUST NOT receive inserted rules
+      assert.doesNotMatch(rulesAfterInsert, /-i phan- -m comment --comment phantun -j ACCEPT/);
+      assert.doesNotMatch(rulesAfterInsert, /-o phan- -m comment --comment phantun -j ACCEPT/);
+      assert.doesNotMatch(fs.readFileSync(iptLog, "utf8"), /-(?:i|o) phan- /);
 
       // Every iptables invocation used -w
       const logLines = fs.readFileSync(iptLog, "utf8").trim().split("\n");
