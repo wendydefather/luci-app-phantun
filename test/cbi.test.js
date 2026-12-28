@@ -221,6 +221,210 @@ describe("LuCI CBI conflict detection & auto-allocation", () => {
     assert.match(res.error, /Conflict.*cli0/);
   });
 
+  it("configures server and client TypedSections as anonymous = true with addremove = true", () => {
+    const cbi = loadCbiModel();
+    assert.deepEqual(cbi.getSectionMeta("server"), {
+      template: "cbi/tblsection",
+      addremove: true,
+      anonymous: true,
+      extedit: false,
+      sectiontype: "server",
+    });
+    assert.deepEqual(cbi.getSectionMeta("client"), {
+      template: "cbi/tblsection",
+      addremove: true,
+      anonymous: true,
+      extedit: false,
+      sectiontype: "client",
+    });
+  });
+
+  it("auto-generates conflict-free UCI section names and defaults when clicking Add", () => {
+    const cbi = loadCbiModel();
+
+    const s0 = cbi.clickAdd("server");
+    const s1 = cbi.clickAdd("server");
+    const c0 = cbi.clickAdd("client");
+
+    assert.deepEqual(s0, {
+      section: "srv0",
+      type: "server",
+      enabled: "0",
+      local_port: "4567",
+      tun_name: "phan-srv0",
+      tun_local: "192.168.201.1",
+      tun_peer: "192.168.201.2",
+      proceed: true,
+    });
+    assert.deepEqual(s1, {
+      section: "srv1",
+      type: "server",
+      enabled: "0",
+      local_port: "4568",
+      tun_name: "phan-srv1",
+      tun_local: "192.168.202.1",
+      tun_peer: "192.168.202.2",
+      proceed: true,
+    });
+    assert.deepEqual(c0, {
+      section: "cli0",
+      type: "client",
+      enabled: "0",
+      local_port: "4569",
+      tun_name: "phan-cli0",
+      tun_local: "192.168.203.1",
+      tun_peer: "192.168.203.2",
+      proceed: true,
+    });
+    assert.deepEqual(cbi.getSections("server"), ["srv0", "srv1"]);
+    assert.deepEqual(cbi.getSections("client"), ["cli0"]);
+  });
+
+  it("avoids collisions with existing named, cross-type, and staged UCI sections when clicking Add", () => {
+    const uciSections = [
+      {
+        ".name": "srv0",
+        ".type": "server",
+        enabled: "1",
+        local_port: "4567",
+        remote_addr: "127.0.0.1:4568",
+        tun_name: "phan-srv0",
+        tun_local: "192.168.201.1",
+        tun_peer: "192.168.201.2",
+      },
+      {
+        ".name": "srv1",
+        ".type": "client", // cross-type section occupying 'srv1' name
+        enabled: "1",
+        local_port: "4568",
+        remote_addr: "203.0.113.1:4567",
+        tun_name: "phan-cli0",
+        tun_local: "192.168.202.1",
+        tun_peer: "192.168.202.2",
+      },
+      {
+        ".name": "custom_srv",
+        ".type": "server",
+        enabled: "0",
+        local_port: "4569",
+        remote_addr: "127.0.0.1:4570",
+        tun_name: "phan-srv1",
+        tun_local: "192.168.203.1",
+        tun_peer: "192.168.203.2",
+      },
+      {
+        ".name": "cli0",
+        ".type": "client",
+        enabled: "0",
+        local_port: "4570",
+        remote_addr: "203.0.113.2:4567",
+        tun_name: "phan-cli1",
+        tun_local: "192.168.204.1",
+        tun_peer: "192.168.204.2",
+      },
+    ];
+    const stagedSections = [
+      ...uciSections,
+      {
+        ".name": "srv2",
+        ".type": "server",
+        enabled: "0",
+        local_port: "4571",
+        tun_name: "phan-srv2",
+        tun_local: "192.168.205.1",
+        tun_peer: "192.168.205.2",
+      },
+    ];
+
+    const cbi = loadCbiModel({ uciSections, stagedSections });
+    const addedSrv = cbi.clickAdd("server");
+    assert.deepEqual(addedSrv, {
+      section: "srv3",
+      type: "server",
+      enabled: "0",
+      local_port: "4572",
+      tun_name: "phan-srv3",
+      tun_local: "192.168.206.1",
+      tun_peer: "192.168.206.2",
+      proceed: true,
+    });
+
+    // Existing client named 'srv1' must remain intact (not overwritten as server)
+    assert.equal(cbi.getSectionData("srv1").type, "client");
+
+    const addedCli = cbi.clickAdd("client");
+    assert.deepEqual(addedCli, {
+      section: "cli1",
+      type: "client",
+      enabled: "0",
+      local_port: "4573",
+      tun_name: "phan-cli2",
+      tun_local: "192.168.207.1",
+      tun_peer: "192.168.207.2",
+      proceed: true,
+    });
+  });
+
+  it("remains fully compatible with pre-existing named sections (read, edit, conflict-check, toggle, delete)", () => {
+    const existing = [
+      {
+        ".name": "hk_server",
+        ".type": "server",
+        enabled: "1",
+        local_port: "4567",
+        remote_addr: "127.0.0.1:4568",
+        tun_name: "phan-hk0",
+        tun_local: "192.168.201.1",
+        tun_peer: "192.168.201.2",
+      },
+      {
+        ".name": "office_client",
+        ".type": "client",
+        enabled: "0",
+        local_port: "4568",
+        remote_addr: "203.0.113.1:4567",
+        tun_name: "phan-office0",
+        tun_local: "192.168.202.1",
+        tun_peer: "192.168.202.2",
+      },
+    ];
+    const cbi = loadCbiModel({ uciSections: existing });
+
+    // Read existing named sections under anonymous TypedSection
+    assert.deepEqual(cbi.getSections("server"), ["hk_server"]);
+    assert.deepEqual(cbi.getSections("client"), ["office_client"]);
+    assert.equal(cbi.cfgvalue("server", "local_port", "hk_server"), "4567");
+    assert.equal(cbi.cfgvalue("server", "tun_name", "hk_server"), "phan-hk0");
+    assert.equal(cbi.cfgvalue("client", "local_port", "office_client"), "4568");
+
+    // Edit & toggle existing named sections
+    assert.equal(cbi.validate("server", "local_port", "5567", "hk_server").ok, true);
+    cbi.writeOption("server", "local_port", "hk_server", "5567");
+    cbi.writeOption("server", "enabled", "hk_server", "0");
+    cbi.writeOption("client", "enabled", "office_client", "1");
+    assert.equal(cbi.getSectionData("hk_server").local_port, "5567");
+    assert.equal(cbi.getSectionData("hk_server").enabled, "0");
+    assert.equal(cbi.getSectionData("office_client").enabled, "1");
+
+    // Add a new server instance alongside named sections & verify cross-section conflict detection
+    const added = cbi.clickAdd("server");
+    assert.equal(added.section, "srv0");
+    assert.equal(added.local_port, "4567"); // freed when hk_server moved to 5567
+    assert.equal(added.tun_name, "phan-srv0");
+    assert.equal(added.tun_local, "192.168.203.1");
+    assert.equal(added.tun_peer, "192.168.203.2");
+
+    const conflict = cbi.validate("server", "local_port", "5567", added.section);
+    assert.equal(conflict.ok, false);
+    assert.match(conflict.error, /Conflict.*hk_server/);
+
+    // Delete existing named section and verify remaining sections are untouched
+    assert.equal(cbi.removeSection("server", "hk_server"), true);
+    assert.equal(cbi.getSectionData("hk_server"), null);
+    assert.deepEqual(cbi.getSections("server"), ["srv0"]);
+    assert.deepEqual(cbi.getSections("client"), ["office_client"]);
+  });
+
   it("allocates distinct defaults across consecutive creations and paired subnets across empty rows", () => {
     const cbi = loadCbiModel();
     const s0 = cbi.createSection("server", "srv0");
@@ -228,26 +432,40 @@ describe("LuCI CBI conflict detection & auto-allocation", () => {
     const c0 = cbi.createSection("client", "cli0");
 
     assert.deepEqual(s0, {
-      stat: true,
+      stat: "srv0",
+      section: "srv0",
+      type: "server",
+      enabled: "0",
       local_port: "4567",
       tun_name: "phan-srv0",
       tun_local: "192.168.201.1",
       tun_peer: "192.168.201.2",
     });
     assert.deepEqual(s1, {
-      stat: true,
+      stat: "srv1",
+      section: "srv1",
+      type: "server",
+      enabled: "0",
       local_port: "4568",
       tun_name: "phan-srv1",
       tun_local: "192.168.202.1",
       tun_peer: "192.168.202.2",
     });
     assert.deepEqual(c0, {
-      stat: true,
+      stat: "cli0",
+      section: "cli0",
+      type: "client",
+      enabled: "0",
       local_port: "4569",
       tun_name: "phan-cli0",
       tun_local: "192.168.203.1",
       tun_peer: "192.168.203.2",
     });
+
+    // Reject invalid explicit section names without mutating UCI
+    const bad = cbi.createSection("server", "bad-name");
+    assert.equal(bad.stat, null);
+    assert.equal(cbi.getSectionData("bad-name"), null);
 
     // Empty rows during render should get distinct, paired subnets per section
     const r1Local = cbi.cfgvalue("server", "tun_local", "newA");

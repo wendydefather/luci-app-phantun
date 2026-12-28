@@ -18,9 +18,10 @@ m = Map("phantun",
 -- so multiple new rows in the same request receive distinct, conflict-free
 -- defaults while keeping tun_local / tun_peer paired per section.
 m._alloc = {
-	port   = {},
-	tun    = {},
-	subnet = {},
+	section = {},
+	port    = {},
+	tun     = {},
+	subnet  = {},
 }
 
 -- ============================================================================
@@ -181,6 +182,32 @@ end
 -- ============================================================================
 -- Per-section auto-fill allocators
 -- ============================================================================
+
+local function section_exists(name)
+	if m._alloc.section[name] then
+		return true
+	end
+	if m.uci:get("phantun", name) ~= nil then
+		return true
+	end
+	local exists_in_staged = false
+	pcall(function()
+		local raw = require("uci")
+		local cs  = raw.cursor("/etc/config", "/tmp/.uci")
+		if cs and cs:get("phantun", name) ~= nil then
+			exists_in_staged = true
+		end
+	end)
+	return exists_in_staged
+end
+
+local function next_free_section(prefix)
+	local n = 0
+	while section_exists(prefix .. n) do
+		n = n + 1
+	end
+	return prefix .. n
+end
 
 local function next_free_port(section, base)
 	if section and m._alloc.port[section] then
@@ -492,6 +519,30 @@ local function add_common_fields(s, kind)
 	end
 end
 
+local function create_instance(self, section, prefix)
+	local target = section
+	if not target or target == "" then
+		target = next_free_section(prefix)
+	end
+	local stat = AbstractSection.create(self, target)
+	if not stat then
+		return nil
+	end
+	local created = (type(stat) == "string" and stat ~= "") and stat or target
+	if created then
+		m._alloc.section[created] = true
+		if self.map.uci:get("phantun", created, "enabled") == nil then
+			self.map.uci:set("phantun", created, "enabled", "0")
+		end
+		local tun_local, tun_peer = next_free_subnet(created, 201)
+		self.map.uci:set("phantun", created, "local_port", next_free_port(created, 4567))
+		self.map.uci:set("phantun", created, "tun_name",   next_free_tun(created, prefix))
+		self.map.uci:set("phantun", created, "tun_local",  tun_local)
+		self.map.uci:set("phantun", created, "tun_peer",   tun_peer)
+	end
+	return created
+end
+
 -- ============================================================================
 -- Server section
 -- ============================================================================
@@ -500,21 +551,13 @@ sv_section = m:section(TypedSection, "server",
 	translate("Each row is an independent phantun-server process."))
 sv_section.template  = "cbi/tblsection"
 sv_section.addremove = true
-sv_section.anonymous = false
+sv_section.anonymous = true
 sv_section.extedit   = false
 
 add_common_fields(sv_section, "srv")
 
 function sv_section.create(self, section, origin)
-	local stat = AbstractSection.create(self, section)
-	if stat and section then
-		local tun_local, tun_peer = next_free_subnet(section, 201)
-		self.map.uci:set("phantun", section, "local_port", next_free_port(section, 4567))
-		self.map.uci:set("phantun", section, "tun_name",   next_free_tun(section, "srv"))
-		self.map.uci:set("phantun", section, "tun_local",  tun_local)
-		self.map.uci:set("phantun", section, "tun_peer",   tun_peer)
-	end
-	return stat
+	return create_instance(self, section, "srv")
 end
 
 -- ============================================================================
@@ -525,21 +568,13 @@ cl_section = m:section(TypedSection, "client",
 	translate("Each row is an independent phantun-client process."))
 cl_section.template  = "cbi/tblsection"
 cl_section.addremove = true
-cl_section.anonymous = false
+cl_section.anonymous = true
 cl_section.extedit   = false
 
 add_common_fields(cl_section, "cli")
 
 function cl_section.create(self, section, origin)
-	local stat = AbstractSection.create(self, section)
-	if stat and section then
-		local tun_local, tun_peer = next_free_subnet(section, 201)
-		self.map.uci:set("phantun", section, "local_port", next_free_port(section, 4567))
-		self.map.uci:set("phantun", section, "tun_name",   next_free_tun(section, "cli"))
-		self.map.uci:set("phantun", section, "tun_local",  tun_local)
-		self.map.uci:set("phantun", section, "tun_peer",   tun_peer)
-	end
-	return stat
+	return create_instance(self, section, "cli")
 end
 
 -- ============================================================================
